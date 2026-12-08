@@ -95,17 +95,20 @@ def main() -> int:
 
     rows = []
 
-    def run(tag, pred_n: torch.Tensor, denorm):
+    def run(tag, pred_n: torch.Tensor, denorm, clamp: float = 0.0):
         ms = motion_stats(pred_n)
         raw = denorm(pred_n).reshape(-1, 32)
         fr = render_motion(D, raw)
         fs = frame_stats(fr)
-        stable = ms["finite"] and ms["max"] < STABLE_MAX + 2.0
+        lim = max(STABLE_MAX + 2.0, clamp + 1.0)
+        stable = ms["finite"] and ms["max"] < lim
+        pinned = clamp > 0 and ms["max"] >= clamp * 0.99
         rows.append((tag, ms, fs, stable))
         print(f"[diagnose] {tag:22s} max|m|={ms['max']:8.2f} first>6 step={ms['first_over']:5d} "
               f"tail|m|={ms['tail_mean']:7.2f} | renderer in [{float(raw.min()):9.1f},{float(raw.max()):9.1f}] "
               f"| frames mean={fs['mean']:.3f} std={fs['std']:.4f} flat={fs['flat']}/{fs['n']} "
-              f"black={fs['black']} white={fs['white']}")
+              f"black={fs['black']} white={fs['white']}"
+              + ("  PINNED-AT-CLAMP (unclamped motion diverges)" if pinned else ""))
         return stable
 
     # 1 the ORIGINAL adapter: the reference (must be stable and well rendered)
@@ -126,7 +129,7 @@ def main() -> int:
         for cfg in cfgs:
             for e in [NULL_IDX] + list(range(1, 6)):
                 tag = f"{EMOTION_NAMES.get(e, 'none')} cfg {cfg:g}"
-                emo_ok &= run(tag, free_run_emotion(model, x, e, cfg), model.denorm_motion)
+                emo_ok &= run(tag, free_run_emotion(model, x, e, cfg), model.denorm_motion, clamp)
 
     print("\n[diagnose] summary")
     if not base_ok:

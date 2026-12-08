@@ -292,22 +292,22 @@ def main():
         dcfg = float((ep.get("defaults") or {}).get("cfg_scale", 1.5))
         lim = max(8.0, float(ep.get("motion_clamp") or 0.0)) + 1.0
 
-        def free(e, cfg):
+        def free(e, cf):
             st = tm.init_state(1, dev, torch.float32)
             ids = torch.tensor([e], device=dev)
             with torch.no_grad():
-                return torch.stack([tm.step_ids(x[t:t + 1], st, ids, cfg=cfg) for t in range(x.shape[0])], 1)[0]
+                return torch.stack([tm.step_ids(x[t:t + 1], st, ids, cfg=cf) for t in range(x.shape[0])], 1)[0]
 
         worst, lips, dsp = 0.0, [], {}
         with torch.no_grad():
-            for cfg in sorted({1.0, dcfg, 2.0}):
-                nul = free(NULL_IDX, cfg)
+            for cf in sorted({1.0, dcfg, 2.0}):        # cf, not cfg: cfg is the StudentConfig
+                nul = free(NULL_IDX, cf)
                 worst = max(worst, float(nul.abs().max()))
                 vb = nul.reshape(-1, 64)
                 vb = vb[1:] - vb[:-1]
                 vb = (vb - vb.mean(0)).flatten()
                 for e in range(1, 6):
-                    fr = free(e, cfg)
+                    fr = free(e, cf)
                     worst = max(worst, float(fr.abs().max()))
                     va = fr.reshape(-1, 64)
                     va = va[1:] - va[:-1]
@@ -326,6 +326,20 @@ def main():
         if ok_off:
             ratio = max(dsp[e] / ok_off[e] for e in ok_off)
             check("9c expression size within 4x the data offsets", ratio < 4.0, f"max ratio={ratio:.2f}")
+        # 9d TRUE stability: free-run WITHOUT the clamp. The clamp is a runtime safety net, not a
+        # crutch -- a pack that only stays in range because of it is exaggerated / pinned and must
+        # not be exported. (Per-row feedback in QWEN_EMOTION_V2 is what makes this pass.)
+        tm.set_runtime(clamp=0.0)
+        worst_raw = 0.0
+        with torch.no_grad():
+            for cf in sorted({1.0, dcfg, 2.0}):
+                for e in range(1, 6):
+                    fr = free(e, cf)
+                    worst_raw = max(worst_raw, float(fr.abs().max()))
+        tm.set_runtime(clamp=float(ep.get("motion_clamp") or 0.0))
+        check("9d stable WITHOUT the clamp (true stability)",
+              math.isfinite(worst_raw) and worst_raw < 8.0,
+              f"unclamped max|motion|={worst_raw:.2f}")
 
     # 10 residual target + checkpoint selection (CPU math, no training)
     try:

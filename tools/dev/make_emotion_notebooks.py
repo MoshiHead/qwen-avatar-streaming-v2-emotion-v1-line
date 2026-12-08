@@ -602,19 +602,31 @@ RUN = WORK / "runs" / RUN_NAME
 PACK = RUN / "emotion_adapter.pt"
 if not PACK.exists():
     fail("No emotion_adapter.pt yet: finish Section 8.")
+_gate_ok = True
 rc, out = psh(f'"$PY" -m qwen_avatar.test_emotion --base {shlex.quote(str(ADAPTER))} '
               f'--emotion {shlex.quote(str(PACK))} --device cuda '
               f'--wav {shlex.quote(str(TEST))} --mimi "$W/mimi.safetensors"', check=False)
 if rc != 0:
-    fail("The trained pack failed the runtime/stability test (output above): motion runs away or "
-         "lip-sync is lost on the test voice. Do NOT stream it. Check the per-evaluation packs in "
-         f"{RUN}/packs (an earlier step may pass), or retrain.")
+    _gate_ok = False
+    _m = ("The trained pack failed the runtime/stability test (output above): motion runs away or "
+          "lip-sync is lost on the test voice. Do NOT stream it. Check the per-evaluation packs in "
+          f"{RUN}/packs (an earlier step may pass), or retrain.")
+    if SMOKE_TEST:
+        warn(_m + "  -- at 200 smoke steps this is expected; the REAL run enforces this gate.")
+    else:
+        fail(_m)
 rc, out = psh(f'"$PY" -m qwen_avatar.diagnose_emotion --base {shlex.quote(str(ADAPTER))} '
               f'--emotion {shlex.quote(str(PACK))} --renderer "$W/renderer_narrow.pt" '
               f'--mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} --device cuda', check=False)
 if rc != 0:
-    fail("diagnose_emotion found an unstable run (output above): do NOT export or stream this pack.")
-ok("Stability gate passed: no motion runaway, lip-sync preserved on the test voice.")
+    _gate_ok = False
+    _m = "diagnose_emotion found an unstable run (output above): do NOT export or stream this pack."
+    if SMOKE_TEST:
+        warn(_m + "  -- smoke mode: continuing to check the export mechanics.")
+    else:
+        fail(_m)
+if _gate_ok:
+    ok("Stability gate passed: no motion runaway, lip-sync preserved on the test voice.")
 EVAL_DIR = RUN / "final_grids"
 psh(f'"$PY" -m qwen_avatar.emotion_preview --base {shlex.quote(str(ADAPTER))} --emotion {shlex.quote(str(PACK))} '
     f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} '
