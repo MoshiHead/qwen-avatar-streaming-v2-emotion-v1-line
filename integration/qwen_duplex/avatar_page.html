@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Aiden</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#07090d;--fg:#e8ebf1;--dim:#8a93a5;--line:#232a37;--acc:#4f8cff;--good:#34c38f;--warn:#f5a524;--bad:#f0565b}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,-apple-system,Segoe UI,sans-serif;overflow:hidden}
+#bar{position:fixed;top:14px;right:16px;display:flex;align-items:center;gap:8px;z-index:3}
+button{font:inherit;font-weight:600;color:var(--fg);background:#141924;border:1px solid #2c3546;border-radius:10px;
+  padding:9px 18px;cursor:pointer;min-width:92px;transition:background .15s,border-color .15s,opacity .15s}
+button:hover:not(:disabled){border-color:#46536c}
+button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+button:disabled{opacity:.38;cursor:default}
+#start{background:var(--acc);border-color:var(--acc);color:#fff}
+#stop{color:var(--bad);border-color:rgba(240,86,91,.5)}
+#status{display:inline-flex;align-items:center;gap:7px;margin-right:6px;font-size:13px;color:var(--dim);
+  padding:6px 11px;border:1px solid var(--line);border-radius:999px;background:rgba(20,25,36,.75)}
+#status i{width:9px;height:9px;border-radius:50%;background:#4a5366}
+#status.live i{background:var(--good)}#status.busy i{background:var(--warn);animation:pulse 1s infinite}
+#status.speak i{background:var(--acc);animation:pulse 1s infinite}#status.bad i{background:var(--bad)}
+@keyframes pulse{50%{opacity:.35}}
+#stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:70px 16px 16px}
+#wrap{position:relative;width:min(92vw,calc(100vh - 92px));aspect-ratio:1/1;max-width:1100px}
+#vid{width:100%;height:100%;display:block;border-radius:18px;background:#0d1118;box-shadow:0 10px 60px rgba(0,0,0,.55)}
+#wrap.dim #vid{filter:brightness(.45) saturate(.6)}
+#overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
+  padding:24px;font-size:clamp(15px,2.2vw,22px);color:#d5dae4;pointer-events:none;text-shadow:0 1px 3px #000}
+#overlay small{display:block;margin-top:8px;font-size:.72em;color:var(--dim)}
+#overlay:empty{display:none}
+</style></head><body>
+<div id="bar">
+  <span id="status"><i></i><span id="statusText">ready</span></span>
+  <button id="start" title="Start talking to Aiden (allows the microphone)">Start</button>
+  <button id="stop" title="Stop Aiden and the microphone" disabled>Stop</button>
+  <button id="reconnect" title="Open a fresh connection to Aiden">Reconnect</button>
+</div>
+<div id="stage"><div id="wrap" class="dim">
+  <canvas id="vid" width="512" height="512"></canvas>
+  <div id="overlay">Press Start and talk<small>Headphones recommended</small></div>
+</div></div>
+<script>
+'use strict';
+/* Avatar-only Aiden page. Same protocol as page.html:
+   browser -> server : 16 kHz PCM16 microphone frames (binary); JSON {type:'stop'|'playing'|'played'|'client'}
+   server -> browser : JSON state/cancel/audio/avatar_clause/...; binary avatar packets
+     b"ADAV" | u32 epoch | AV01 header (44 B: jpeg_len@32, pcm_len@36, flags@44 [1 first, 2 last], seq@48)
+     | JPEG | 40 ms PCM16 @ 24 kHz.
+   Audio is the master clock: each packet's audio is scheduled gaplessly and its frame is drawn when
+   that audio is heard. Buttons: Start = microphone + connection; Stop = interrupt Aiden, release the
+   microphone, close the session (the avatar stops rendering); Reconnect = a fresh session (the server
+   replaces any previous one, so a stale tab or dropped network never blocks it). */
+const $=id=>document.getElementById(id);
+const vid=$('vid'), vctx=vid.getContext('2d'), wrap=$('wrap');
+const btnStart=$('start'), btnStop=$('stop'), btnRe=$('reconnect');
+
+let ws=null, want=false, retries=0, retryTimer=null, lastAction=0;
+let stopped=0, current=0;                 // epochs: per connection (the server restarts them at 1)
+let ac=null, pac=null, micStream=null, micNode=null, micSrc=null, hadFrame=false;
+
+/* ---------------- UI ---------------- */
+function overlay(text,small){const o=$('overlay');o.textContent=text||'';
+  if(text&&small){const s=document.createElement('small');s.textContent=small;o.appendChild(s);}}
+function status(text,cls){$('statusText').textContent=text;$('status').className=cls||'';}
+function buttons(){
+  const open=ws&&ws.readyState===1;
+  btnStart.disabled=want;                 // live or connecting
+  btnStop.disabled=!want&&!micStream&&!open;
+}
+function dim(on){wrap.classList.toggle('dim',on);}
+
+/* ---------------- audio ---------------- */
+function ctx(){if(!ac)ac=new (window.AudioContext||window.webkitAudioContext)({sampleRate:16000});return ac;}
+function pctx(){if(!pac)pac=new (window.AudioContext||window.webkitAudioContext)({sampleRate:24000,latencyHint:'interactive'});return pac;}
+function unlockAudio(){try{ctx().resume();}catch(e){} try{pctx().resume();}catch(e){}}   // inside the click
+function outLatency(c){return c.outputLatency||c.baseLatency||0;}
+function send(obj){if(ws&&ws.readyState===1)ws.send(JSON.stringify(obj));}
+
+const AV_JITTER=0.12, AV_MAX_BUF=0.40;
+const av={frames:[],sources:new Set(),playhead:0,timers:new Set()};
+const fb={sources:new Map(),playhead:0,chain:Promise.resolve()};   // browser-audio fallback (no avatar)
+function avAt(at,fn){const c=pctx(),ms=Math.max(0,(at-c.currentTime+outLatency(c))*1000);
+  const t=setTimeout(()=>{av.timers.delete(t);fn();},ms);av.timers.add(t);}
+function flushAudio(){
+  for(const e of av.sources){try{e.s.stop()}catch(err){}}
+  av.sources.clear();
+  for(const f of av.frames)f.bmp?.close?.();
+  av.frames=[];av.playhead=0;
+  for(const t of av.timers)clearTimeout(t);
+  av.timers.clear();
+  for(const [s,e] of fb.sources){clearTimeout(e.timer);try{s.stop()}catch(err){}}
+  fb.sources.clear();fb.playhead=0;
+}
+function stopAudio(epoch){stopped=Math.max(stopped,epoch||0);flushAudio();}
+function drawBitmap(b){vctx.drawImage(b,0,0,512,512);if(!hadFrame){hadFrame=true;}}
+function drawJpeg(u8){createImageBitmap(new Blob([u8],{type:'image/jpeg'})).then(b=>{drawBitmap(b);b.close();}).catch(()=>{});}
+
+function onAvatarPacket(buf){
+  const u8=new Uint8Array(buf);
+  if(u8.length<52||u8[0]!==65||u8[1]!==68||u8[2]!==65||u8[3]!==86)return;          // "ADAV"
+  const dv=new DataView(u8.buffer,u8.byteOffset,u8.byteLength);
+  const epoch=dv.getUint32(4,true);
+  if(epoch&&epoch<=stopped)return;
+  if(u8[8]!==65||u8[9]!==86||u8[10]!==48||u8[11]!==49)return;                       // "AV01"
+  const jl=dv.getUint32(32,true), pl=dv.getUint32(36,true), flags=dv.getUint32(44,true), seq=dv.getUint32(48,true);
+  if(52+jl+pl>u8.length)return;
+  const jpeg=u8.slice(52,52+jl), pcm=u8.slice(52+jl,52+jl+pl);
+  const c=pctx();
+  if(c.state!=='running'){drawJpeg(jpeg);return;}
+  const now=c.currentTime;
+  let t=av.playhead;
+  if(t<now+0.01)t=now+AV_JITTER;                                   // start, or after an underrun
+  else if(!epoch&&t-now>AV_MAX_BUF)return;                          // idle frames: never build latency
+  const i16=new Int16Array(pcm.buffer,0,pcm.byteLength>>1), f=new Float32Array(i16.length);
+  for(let i=0;i<i16.length;i++)f[i]=i16[i]/32768;
+  let dur=0.04;
+  if(f.length){
+    const b=c.createBuffer(1,f.length,24000);b.copyToChannel(f,0);dur=b.duration;
+    const s=c.createBufferSource();s.buffer=b;s.connect(c.destination);s.start(t);
+    const e={s,epoch};av.sources.add(e);s.onended=()=>{av.sources.delete(e);s.disconnect();};
+  }
+  av.playhead=t+dur;
+  const fr={t,bmp:null};av.frames.push(fr);
+  createImageBitmap(new Blob([jpeg],{type:'image/jpeg'})).then(b=>{fr.bmp=b;}).catch(()=>{});
+  // acknowledgements: the server records what you actually heard (needed for barge-in and history)
+  if(epoch&&seq&&(flags&1))avAt(t,()=>{if(epoch>stopped){send({type:'playing',seq,epoch});status('speaking','speak');}});
+  if(epoch&&seq&&(flags&2))avAt(t+dur,()=>{if(epoch>stopped)send({type:'played',seq,epoch});});
+}
+function drawLoop(){
+  if(pac&&av.frames.length){
+    const at=pac.currentTime-outLatency(pac);let pick=null;
+    while(av.frames.length&&av.frames[0].t<=at){const fr=av.frames.shift();if(pick)pick.bmp?.close?.();pick=fr;}
+    if(pick&&pick.bmp){drawBitmap(pick.bmp);pick.bmp.close();}
+  }
+  requestAnimationFrame(drawLoop);
+}
+requestAnimationFrame(drawLoop);
+
+async function playFallback(m){                                     // only when the avatar is not connected
+  if(m.epoch<=stopped)return;
+  const c=ctx(), u=Uint8Array.from(atob(m.b64),ch=>ch.charCodeAt(0));
+  const ab=await c.decodeAudioData(u.buffer);
+  if(m.epoch<=stopped||c.state!=='running')return;
+  const s=c.createBufferSource();s.buffer=ab;s.connect(c.destination);
+  const t=Math.max(c.currentTime+0.035,fb.playhead);s.start(t);fb.playhead=t+ab.duration;
+  const timer=setTimeout(()=>{if(m.epoch>stopped){send({type:'playing',seq:m.seq,epoch:m.epoch});status('speaking','speak');}},
+    Math.max(0,(t-c.currentTime)*1000));
+  fb.sources.set(s,{timer});
+  s.onended=()=>{fb.sources.delete(s);s.disconnect();if(m.epoch>stopped)send({type:'played',seq:m.seq,epoch:m.epoch});};
+}
+
+/* ---------------- microphone ---------------- */
+async function startMic(){
+  if(micStream)return true;
+  const c=ctx();
+  try{
+    await c.resume();
+    if(!navigator.mediaDevices?.getUserMedia)throw new Error('this page needs HTTPS (or localhost) for the microphone');
+    const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,
+      autoGainControl:true,channelCount:1}});
+    if(!want){stream.getTracks().forEach(t=>t.stop());return false;}   // Stop pressed meanwhile
+    if(c.sampleRate!==16000)throw new Error('16 kHz browser audio is required');
+    micStream=stream;
+    micSrc=c.createMediaStreamSource(stream);
+    micNode=c.createScriptProcessor(512,1,1);
+    micNode.onaudioprocess=e=>{
+      if(!ws||ws.readyState!==1)return;
+      const f=e.inputBuffer.getChannelData(0), pcm=new Int16Array(f.length);
+      for(let i=0;i<f.length;i++)pcm[i]=Math.max(-1,Math.min(1,f[i]))*32767;
+      ws.send(pcm.buffer);
+    };
+    micSrc.connect(micNode);micNode.connect(c.destination);
+    return true;
+  }catch(e){
+    stopMic();
+    want=false;
+    status('microphone blocked','bad');
+    overlay('Microphone not available',(e&&e.name==='NotAllowedError')?
+      'Allow the microphone for this site (address bar), then press Start.':String(e&&e.message||e));
+    buttons();
+    return false;
+  }
+}
+function stopMic(){
+  try{micNode&&(micNode.onaudioprocess=null);micNode?.disconnect();micSrc?.disconnect();}catch(e){}
+  micStream?.getTracks().forEach(t=>t.stop());
+  micStream=null;micNode=null;micSrc=null;
+}
+
+/* ---------------- connection ---------------- */
+function closeWs(code,reason){
+  const old=ws;ws=null;
+  if(old){old.onopen=old.onmessage=old.onerror=null;old.onclose=null;
+    try{if(old.readyState<2)old.close(code||1000,reason||'');}catch(e){}}
+}
+function connect(){
+  clearTimeout(retryTimer);
+  closeWs(1000,'reconnect');
+  stopAudio(0);stopped=0;current=0;                 // a new session starts its epochs at 1
+  status(retries?'reconnecting…':'connecting…','busy');
+  if(!hadFrame)overlay('Connecting…');
+  const sock=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+  sock.binaryType='arraybuffer';
+  ws=sock;buttons();
+  sock.onopen=()=>{
+    if(ws!==sock)return;
+    retries=0;dim(false);overlay('');
+    status('listening','live');buttons();
+    send({type:'client',event:'avatar page connected',detail:navigator.userAgent});
+  };
+  sock.onmessage=ev=>{
+    if(ws!==sock)return;
+    if(ev.data instanceof ArrayBuffer){onAvatarPacket(ev.data);return;}
+    let m;try{m=JSON.parse(ev.data);}catch(e){return;}
+    current=Math.max(current,m.epoch||0);
+    onMessage(m);
+  };
+  sock.onerror=()=>{};
+  sock.onclose=ev=>{
+    if(ws!==sock)return;                            // a socket we replaced ourselves
+    ws=null;stopAudio(current);buttons();
+    if(!want){status('stopped','');return;}
+    if(ev.code===4000){                             // another tab/window took over the session
+      want=false;stopMic();dim(true);buttons();
+      status('in use elsewhere','bad');
+      overlay('Aiden was opened in another tab or window','Press Reconnect to use it here.');
+      return;
+    }
+    retries++;
+    if(retries>6){
+      want=false;stopMic();dim(true);buttons();
+      status('offline','bad');
+      overlay('Cannot reach Aiden','Press Reconnect. If it keeps failing, reload the page (the access code may be needed again).');
+      return;
+    }
+    const delay=Math.min(500*2**(retries-1),8000);
+    dim(true);status('reconnecting…','busy');
+    overlay('Connection lost: reconnecting…','attempt '+retries+' of 6');
+    retryTimer=setTimeout(()=>{if(want)connect();},delay);
+  };
+}
+function onMessage(m){
+  switch(m.type){
+  case 'state':
+    if(m.state==='speaking')status('speaking','speak');
+    else if(m.state==='thinking'||m.state==='hold')status('thinking','busy');
+    else if(m.state==='listening')status('listening','live');
+    break;
+  case 'cancel':stopAudio(m.epoch);break;
+  case 'audio':fb.chain=fb.chain.then(()=>playFallback(m)).catch(()=>{});break;
+  case 'error':console.warn('Aiden:',m.message);break;
+  default:break;                                    // transcripts, metrics, tools: not shown on this page
+  }
+}
+
+/* ---------------- buttons ---------------- */
+async function start(){
+  if(want)return;
+  unlockAudio();                                    // must happen inside the click
+  want=true;retries=0;buttons();
+  status('starting…','busy');overlay(hadFrame?'':'Starting…');
+  if(!await startMic())return;
+  if(!want){stopMic();return;}
+  connect();
+}
+function stop(){
+  want=false;clearTimeout(retryTimer);retries=0;
+  send({type:'stop'});                              // interrupt the current reply first
+  stopAudio(current);
+  stopMic();
+  closeWs(1000,'stopped');                          // ends the session: the avatar stops rendering
+  dim(true);status('stopped','');
+  overlay('Stopped','Press Start to talk again.');
+  buttons();
+}
+async function reconnect(){
+  const t=performance.now();if(t-lastAction<600)return;lastAction=t;
+  unlockAudio();
+  clearTimeout(retryTimer);
+  send({type:'stop'});
+  closeWs(1000,'reconnect');
+  stopAudio(current);
+  want=true;retries=0;buttons();
+  if(!await startMic())return;
+  if(!want){stopMic();return;}
+  connect();
+}
+btnStart.onclick=start;
+btnStop.onclick=stop;
+btnRe.onclick=reconnect;
+document.addEventListener('pointerdown',()=>{if(pac&&pac.state!=='running')pac.resume();});
+window.addEventListener('pagehide',()=>{if(ws){send({type:'stop'});closeWs(1000,'page closed');}});
+buttons();
+</script></body></html>

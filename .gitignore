@@ -1,0 +1,34 @@
+# Patterns starting with "/" match only at the project root. Do NOT remove the "/": unanchored
+# "models/" or "assets/" would also drop source folders such as src/moshi_pkg/moshi/models/
+# and src/imtalker/static/ from the repository.
+
+# environments and caches (created by scripts/setup_env.sh, scripts/make_prompts.sh)
+/env/
+/env-tts/
+/env-emogen/
+/.miniforge/
+/.cache/
+/.bin/
+__pycache__/
+*.pyc
+# downloaded weights and models (scripts/prepare_*.sh, scripts/make_prompts.sh)
+/hf/
+/weights/
+/assets/
+/models/
+# generated data, training runs, logs
+/data/
+/runs/
+/logs/
+/captures/
+/crashlogs/
+# per-machine state written by the scripts
+/.python_path
+/.snap_path
+/.gpu_probe.env
+# runtime symlinks made by scripts/run_teacher.sh
+/src/niloys/live/static/
+# never commit secrets
+hf_token*
+*.token
+.env

@@ -1,0 +1,3 @@
+# bash scripts and notebooks must keep LF line endings (also when committed from Windows)
+*.sh    text eol=lf
+*.ipynb text eol=lf
