@@ -536,6 +536,10 @@ def main():
     ap.add_argument("--crop", type=int, default=48, help="steps per crop (x 80 ms); shorter clips are padded")
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--alpha", type=float, default=64.0)
+    ap.add_argument("--freeze_res_head", action="store_true",
+                    help="exclude head_res from LoRA: the residual head (last + r) accumulates any "
+                         "emotion component over a free-running rollout; freezing it forces the "
+                         "emotion through the non-accumulating absolute head (stability)")
     ap.add_argument("--lora_dropout", type=float, default=0.05)
     ap.add_argument("--lr", type=float, default=1e-4, help="LoRA learning rate")
     ap.add_argument("--lr_emotion", type=float, default=2e-4, help="emotion conditioner learning rate")
@@ -632,7 +636,8 @@ def main():
     if offs.get("peak") is not None:
         model.emotion.latent_offsets.copy_(torch.as_tensor(offs["peak"]).float())
         model.emotion.latent_offsets_mean.copy_(torch.as_tensor(offs["mean"]).float())
-    apply_emotion_lora(model, rank=args.rank, alpha=args.alpha, dropout=args.lora_dropout, verbose=D.main)
+    apply_emotion_lora(model, rank=args.rank, alpha=args.alpha, dropout=args.lora_dropout, verbose=D.main,
+                       include_res=not args.freeze_res_head)
     if args.init_emotion:
         ep = load_emotion_pack(args.init_emotion)
         own = model.state_dict()

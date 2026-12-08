@@ -260,10 +260,16 @@ def _set_child(root, dotted, new):
     setattr(_get_child(root, parent) if parent else root, last, new)
 
 
-def lora_target_names(model: CausalMotionStudent) -> list[str]:
+def lora_target_names(model: CausalMotionStudent, include_res: bool = True) -> list[str]:
     """attention + MLP of every block, the conditioning fusion and the output heads.
     NOT helium_proj / helium_ln (the audio input projection: frozen to keep lip-sync, like the
-    frozen audio projections in PersonaPlex) and NOT prev_enc (the motion-context encoder)."""
+    frozen audio projections in PersonaPlex) and NOT prev_enc (the motion-context encoder).
+
+    include_res=False (--freeze_res_head) also excludes head_res. The residual head computes
+    res = last_frame + r, so any emotion component it learns is ADDED to the previous frame and
+    accumulates over a free-running rollout -- this is what makes the large-offset emotions
+    (happy / surprise) diverge. Freezing it forces the emotion displacement through head_abs
+    (absolute, non-accumulating) and keeps the base adapter's stable residual dynamics."""
     names = []
     for name, mod in model.named_modules():
         if not isinstance(mod, nn.Linear) or isinstance(mod, LoRALinear) or ".lora_" in name \
@@ -272,22 +278,23 @@ def lora_target_names(model: CausalMotionStudent) -> list[str]:
         if name.startswith("blocks.") and (name.endswith(".attn.qkv") or name.endswith(".attn.proj")
                                            or name.endswith(".mlp.0") or name.endswith(".mlp.3")):
             names.append(name)
-        elif name in ("fuse_gate", "fuse_lin", "head_abs", "head_res", "head_gate"):
+        elif name in ("fuse_gate", "fuse_lin", "head_abs", "head_gate") or (include_res and name == "head_res"):
             names.append(name)
     return names
 
 
 def apply_emotion_lora(model: "EmotionMotionStudent", rank: int = 32, alpha: float | None = None,
-                       dropout: float = 0.05, verbose: bool = True) -> list[str]:
+                       dropout: float = 0.05, verbose: bool = True, include_res: bool = True,
+                       targets: list[str] | None = None) -> list[str]:
     """Freeze the base, add LoRA adapters, unfreeze the emotion conditioner (as PersonaPlex
-    apply_emotion_lora_to_model)."""
+    apply_emotion_lora_to_model). `targets` (a pack's recorded list) wins over include_res."""
     if alpha is None or float(alpha) <= 0:
         alpha = float(2 * int(rank))
     for p in model.parameters():
         p.requires_grad_(False)
     for p in model.emotion.parameters():
         p.requires_grad_(True)
-    targets = lora_target_names(model)
+    targets = list(targets) if targets is not None else lora_target_names(model, include_res)
     for name in targets:
         _set_child(model, name, LoRALinear(_get_child(model, name), rank, alpha, dropout))
     if verbose:
@@ -556,7 +563,8 @@ def load_emotion_student(base_path, emotion_path, device="cpu", merge: bool = Tr
                           "may not fit this base (retrain the emotion adapter on this base)")
     model = build_from_base(base_pack)
     lo = epack["lora"]
-    apply_emotion_lora(model, rank=int(lo["rank"]), alpha=float(lo["alpha"]), dropout=0.0, verbose=False)
+    apply_emotion_lora(model, rank=int(lo["rank"]), alpha=float(lo["alpha"]), dropout=0.0, verbose=False,
+                       targets=lo.get("targets"))
     missing, unexpected = model.load_state_dict(epack["state"], strict=False)
     miss = [k for k in missing if k.startswith("emotion.") or ".lora_" in k]
     if miss or unexpected:

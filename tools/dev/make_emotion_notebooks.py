@@ -405,6 +405,9 @@ BATCH         = 48            # crops per GPU per step
 CROP          = 48            # steps per crop (x 80 ms = 3.8 s)
 LORA_RANK     = 32
 LORA_ALPHA    = 64
+FREEZE_RES_HEAD = True        # exclude head_res from LoRA: the residual head (last + r) ACCUMULATES any
+                              # emotion component over a free-running rollout (the happy/surprise divergence).
+                              # Frozen, emotion goes through the non-accumulating absolute head. False = old behaviour.
 LR            = 1e-4          # LoRA
 LR_EMOTION    = 2e-4          # emotion conditioner (x2, as PersonaPlex)
 CFG_DROP      = 0.2           # null-emotion dropout (classifier-free guidance)
@@ -534,6 +537,7 @@ if RESTART and RUN.exists() and not job_running("train_emotion"):
 RUN.mkdir(parents=True, exist_ok=True)
 args = (f"--data {shlex.quote(str(DATA))} --base {shlex.quote(str(ADAPTER))} --out {shlex.quote(str(RUN))} "
         f"--steps {STEPS} --warmup {WARMUP} --batch {BATCH} --crop {CROP} --rank {LORA_RANK} --alpha {LORA_ALPHA} "
+        + ("--freeze_res_head " if FREEZE_RES_HEAD else "") +
         f"--lr {LR} --lr_emotion {LR_EMOTION} --cfg_drop {CFG_DROP} --target {TARGET} --slow_win {SLOW_WIN} "
         f"--p_swap {P_SWAP} --w_swap {W_SWAP} "
         f"--w_expr {W_EXPR} --p_neutral_ctx {P_NEUTRAL_CTX} --w_preserve {W_PRESERVE} "
