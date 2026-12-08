@@ -152,6 +152,20 @@ the motion adapter and the distilled renderer instead:
 | — | null row trained to reproduce the original adapter: `none` = the original avatar |
 | IMTRenderer avatar fine-tune | Stage A (ported), then Stage B: re-distil `renderer_narrow.pt` from it on emotional motion |
 
+**Voice independence + stability (QWEN_EMOTION_V2).** The emotion dataset's voice is not the streaming
+voice (Qwen3-TTS), and the avatar service receives only PCM audio — there is no speaker/voice conditioning
+to reuse. Training therefore uses a residual target (`--target residual`, default): lip sync is the frozen
+base adapter's own output on the same audio, and the label adds only the slow (~1 s) expression displacement
+with the neutral-clip voice bias removed; swapped-audio rows train the label's data-driven offset.
+Free-running with guidance is trained (guidance-amplified feedback in the scheduled-sampling pass) and
+tested on the test voice (`test_voice_eval`: stability, lip-sync, expression probe at cfg 1.0/default/2.0);
+`--select_by stable_score` (default) picks the best checkpoint by that probe gated on stability and lip-sync,
+a pack is saved at every evaluation (`runs/<run>/packs/stepNNNNNN.pt`), early stopping ends training when the
+score stops improving, and a motion clamp stored in the pack (`motion_clamp`) bounds the shown + fed-back
+motion at runtime (CUDA-graph safe; `none` is still exactly the original adapter). `qwen_avatar.diagnose_emotion`
+traces adapter → guidance → renderer on the test voice (exit 2 = unstable pack; notebook 05 Section 9 refuses
+to export it). Old behaviour: `--target full --select_by val_loss`.
+
 * **Smoke test:** both 05 and 06 have `SMOKE_TEST = True` in Section 0. It runs the whole notebook on a small
   subset (200 steps) into `WORK_DIR_smoke`, with no upload, and ends with *SMOKE TEST PASSED*. Then set it to `False`
   for the real run.

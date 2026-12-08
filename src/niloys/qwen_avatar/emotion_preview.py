@@ -131,6 +131,22 @@ def grid_frames(D, motions: torch.Tensor, labels, cols: int = 3, tile: int = 256
     return grid
 
 
+def motion_sanity(model, raw: torch.Tensor, labels, clamp: float = 0.0):
+    """Runaway detector for the grids: per-panel max |normalized motion| (should be ~< 6-8).
+    Returns (ok, lines); panels beyond the limit are marked UNSTABLE in their label."""
+    lim = max(8.0, float(clamp)) + 1.0
+    norm = model.norm_motion(raw.float())
+    lines, ok = [], True
+    for i, lb in enumerate(labels):
+        mx = float(norm[i].abs().max())
+        bad = not (mx < lim) or not torch.isfinite(norm[i]).all()
+        ok = ok and not bad
+        lines.append(f"[emotion-preview] {lb}: max|motion|={mx:.2f}" + ("  <-- UNSTABLE" if bad else ""))
+        if bad:
+            labels[i] = lb + " UNSTABLE"
+    return ok, lines
+
+
 @torch.no_grad()
 def make_grid_video(model, base_pack, D, mimi, wav, out_path, emotions=None, cfg: float = 1.5,
                     strength: float = 1.0, offset: float = 0.0, gain: float | None = None,
@@ -146,8 +162,18 @@ def make_grid_video(model, base_pack, D, mimi, wav, out_path, emotions=None, cfg
     offs = offset_table(model) if offset else None
     mot = motions_for_feats(model, feats, k, L, af["pad"], emotions, cfg, strength, g, offset, offs)
     labels = [f"{emotion_name(e)}  cfg {cfg:g}" if e != NULL_IDX else "original" for e in emotions]
+    sane, lines = motion_sanity(model, mot, labels, float(getattr(model, "rt_clamp", 0.0)))
+    for ln in lines:
+        print(ln, flush=True)
+    if not sane:
+        print("[emotion-preview] WARNING: motion runaway detected -- frames may be flat or missing; "
+              "do not stream this pack (see qwen_avatar.diagnose_emotion)", flush=True)
     frames = grid_frames(D, mot, labels, cols=cols, tile=tile)
     n = frames.shape[0]
+    flat = int((frames.std(axis=(1, 2, 3)) < 2.0).sum())
+    if flat:
+        print(f"[emotion-preview] WARNING: {flat}/{n} rendered frames are (near-)flat -- "
+              "the renderer saturated on out-of-range motion", flush=True)
     pcm16 = (np.clip(pcm[: n * 960], -1, 1) * 32767).astype(np.int16)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -14,24 +14,32 @@ The PersonaPlex recipe (train_emotion_lora.ipynb, EMOTION_V5), mapped onto the c
   * audio-swap decorrelation (p=0.3): the audio of a DIFFERENT-emotion clip, the label of this one;
     per-frame losses masked, only the clip-level expression loss (weight 2.0) -> the emotion must
     come from the label, not from the voice (Qwen's TTS voice is not acted)
+  * --target residual (default, QWEN_EMOTION_V2): the dataset voice never enters the target. The
+    fast (lip-sync) part of the target is the FROZEN base adapter's own output on the same audio;
+    the emotion label only adds the slow (~1 s) expression displacement, measured against the
+    neutral clips' mean residual (voice bias removed). Audio-swap rows train the data-driven
+    offset of the label on the swapped audio's lip-sync.
   * neutral-context augmentation (p=0.5): an emotional sample starts from a neutral motion context
     (the runtime start state), so the model has to CREATE the expression from the label instead
     of continuing the expression already present in the teacher-forced context
-  * scheduled sampling pass on the model's own predictions (as the base adapter's training) so
-    free-running (the runtime) keeps the expression
+  * scheduled sampling pass on the model's own predictions (as the base adapter's training), with
+    guidance-amplified feedback (cfg 1..2.5) on a fraction of rows, so free-running (the runtime,
+    incl. guidance) keeps the expression without drifting
   * 1/sqrt(freq) class re-weighting, WarmupEMA 0.999, AdamW (LoRA 1e-4, emotion 2e-4, wd 1e-4),
-    warmup + cosine, grad clip 1.0, bf16 autocast, best checkpoint by EMA validation loss
-  * evaluation: held-out loss, free-running error, and the expression probe = for neutral
-    held-out audio, the motion displacement each emotion label produces vs the data offset of
-    that emotion (cosine / strength) -- the Qwen analogue of PersonaPlex's 2x3 test grids,
-    which are also rendered (--grid_every, --test_wav, --renderer)
+    warmup + cosine, grad clip 1.0, bf16 autocast
+  * evaluation: held-out loss, free-running error, the expression probe on neutral held-out audio,
+    and the TEST-VOICE evaluation (--test_wav, the streaming pipeline's voice): free-running
+    stability, lip-sync preservation and the expression probe at guidance 1.0/default/2.0
+  * best checkpoint by --select_by (default stable_score: the test-voice expression probe, gated
+    by stability and lip-sync); a pack is saved at EVERY evaluation (packs/stepNNNNNN.pt);
+    early stopping after --early_stop evaluations without improvement
 
 Single GPU or DDP (torchrun), resumable (OUT/checkpoints/latest.pt).
 
 Outputs (OUT):
-    emotion_adapter.pt   the pack to deploy (best EMA val loss) -> AVATAR_EMOTION_PACK at runtime
-    best.pt / last.pt    packs (same format);  checkpoints/latest.pt  training state
-    train.log, metrics.jsonl, emotion_info.json, grids/*.mp4
+    emotion_adapter.pt   the pack to deploy (best by --select_by) -> AVATAR_EMOTION_PACK at runtime
+    best.pt / last.pt    packs (same format);  packs/stepNNNNNN.pt  a pack per evaluation
+    checkpoints/latest.pt  training state;  train.log, metrics.jsonl, emotion_info.json, grids/*.mp4
 
     python -m qwen_avatar.train_emotion --data /workspace/qwen_emotion_data --base weights/adapter/final.pt \
         --out runs/emotion_v1
@@ -51,6 +59,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 _NILOYS = str(Path(__file__).resolve().parent.parent)
 if _NILOYS not in sys.path:
@@ -157,6 +166,65 @@ def batch_tensors(batch, model, args, device):
     return x, y_n, prev_n, pv, m, e
 
 
+# ---------------------------------------------------------------- residual (voice-independent) target
+#
+# --target residual (QWEN_EMOTION_V2): lip sync comes from the FROZEN base adapter, the emotion
+# label only adds the slow expression displacement:
+#
+#     target(x, e) = base(x) + slow(m_e - base(x)) - bias           (full rows)
+#     target(x, e) = base(x) + offset_mean[e]                        (audio-swapped rows)
+#     target(x)    = base(x)                                         (null rows, unchanged)
+#
+# slow() = a ~1 s masked moving average (the held expression: brows, eyes, mouth corners). The
+# fast, frame-to-frame part of the dataset motion -- which carries the DATASET voice's articulation
+# style -- is replaced by the base adapter's output on the same audio. bias = the mean slow
+# residual over NEUTRAL clips (the dataset-voice / recording-style offset the base would not
+# produce on the streaming voice), so the emotion rows learn only the emotion displacement.
+
+def slow_component(x, m, win: int):
+    """Centred masked moving average of x [B,T,...] over `win` steps (replicate edges)."""
+    if win <= 1:
+        return x
+    B, T = m.shape
+    mf = m.float()
+    xs = x.reshape(B, T, -1).transpose(1, 2)
+    p, q = win // 2, win - 1 - win // 2
+    xs = F.pad(xs, (p, q), mode="replicate")
+    mp = F.pad(mf[:, None], (p, q), mode="replicate")
+    num = F.avg_pool1d(xs * mp, win, stride=1)
+    den = F.avg_pool1d(mp, win, stride=1).clamp_min(1e-6)
+    return (num / den).transpose(1, 2).reshape(x.shape)
+
+
+@torch.no_grad()
+def compute_voice_bias(base, clips, args, pad, device, win: int, max_clips: int = 24):
+    """bias [64] = mean over neutral clips of slow(motion - base(x)), normalized units, computed
+    teacher-forced on whole clips (same alignment as the batcher: motion j = t - lookahead)."""
+    from qwen_avatar.features import stack_context
+    k, L = args.context, args.lookahead
+    neut = [c for c in clips if c.emotion == 0][:max_clips]
+    if not neut:
+        return torch.zeros(64, device=device)
+    mm, ms = base.motion_mean, base.motion_std
+    pad_t = torch.as_tensor(pad, device=device, dtype=torch.float32)
+    tot, cnt = torch.zeros(64, device=device), 0.0
+    for c in neut:
+        f = torch.from_numpy(np.asarray(c.feats[0, : c.n], dtype=np.float32)).to(device)
+        x = stack_context(f, k, pad_t).unsqueeze(0)                              # [1,n,F]
+        y = torch.from_numpy(c.motion).to(device)                                # [n,2,32]
+        j = torch.arange(c.n, device=device) - L
+        y_n = ((y[j.clamp(0, c.n - 1)] - mm) / ms).unsqueeze(0)                  # [1,n,2,32]
+        prev = torch.zeros(1, c.n, 64, device=device)
+        prev[0, 1:] = y_n[0, :-1].reshape(c.n - 1, 64)
+        prev = prev * (j - 1 >= 0).float()[None, :, None]
+        b_out = base(x, prev)[0].float()
+        msk = (j >= 0)
+        d = slow_component(y_n - b_out, msk[None], win)[0].reshape(c.n, 64)
+        tot += d[msk].sum(0)
+        cnt += float(msk.sum())
+    return tot / max(cnt, 1.0)
+
+
 # ---------------------------------------------------------------- losses
 
 def per_sample_losses(out, y, m):
@@ -185,37 +253,65 @@ def wmean(v, w):
 
 
 class EmotionLoss(nn.Module):
-    """Teacher-forced + scheduled-sampling passes in ONE forward (one DDP graph)."""
+    """Teacher-forced + scheduled-sampling passes in ONE forward (one DDP graph).
+
+    self.residual (None = --target full, the original loss): dict(win, bias[64], off_norm[7,64],
+    ss_cfg_p, ss_cfg_max) on the training device; set by main() before the DDP wrap."""
 
     def __init__(self, model, base):
         super().__init__()
         self.model = model
         self._base = [base]                    # frozen original adapter (not a registered module)
+        self.residual = None
 
     def forward(self, x, noisy, prev_n, pv, y_n, m, ids, data_w, null_w, swap_w, a: dict):
         base = self._base[0]
 
         def one_pass(prev):
             out = self.model(x, prev, ids)[0].float()
-            L = per_sample_losses(out, y_n, m)
             with torch.no_grad():
                 b_out = base(x, prev)[0].float()
             mf = m.float()[..., None, None]
             pres = ((out - b_out).pow(2) * mf).sum((1, 2, 3)) / (mf.sum((1, 2, 3)).clamp_min(1.0) * 64)
+            if self.residual is not None:
+                r = self.residual
+                delta = slow_component(y_n - b_out, m, r["win"]) - r["bias"].view(1, 1, 2, 32)
+                d_swap = r["off_norm"][ids.clamp(0, NULL_IDX)].view(-1, 1, 2, 32)
+                delta = torch.where(swap_w.bool()[:, None, None, None], d_swap, delta)
+                delta = delta * (data_w + swap_w)[:, None, None, None]     # null rows: target = base
+                target = b_out + delta
+                Lt = per_sample_losses(out, target, m)
+                frame = Lt["mse"] + a["w_l1"] * Lt["l1"] + a["w_vel"] * Lt["vel"]
+                wrow = data_w + a["w_swap"] * swap_w + a["w_preserve"] * null_w
+                loss = wmean(frame, wrow)
+                Ly = per_sample_losses(out, y_n, m)                        # logs vs the raw data
+                return out, loss, {"frame": wmean(frame, data_w), "mse": wmean(Ly["mse"], data_w),
+                                   "expr": wmean(Ly["expr"], data_w), "swap_expr": wmean(Lt["expr"], swap_w),
+                                   "preserve": wmean(pres, null_w)}, b_out
+            L = per_sample_losses(out, y_n, m)
             frame = L["mse"] + a["w_l1"] * L["l1"] + a["w_vel"] * L["vel"]
             loss = wmean(frame, data_w) + a["w_expr"] * wmean(L["expr"], data_w) \
                 + a["w_swap"] * wmean(L["expr"], swap_w) + a["w_preserve"] * wmean(pres, null_w)
             return out, loss, {"frame": wmean(frame, data_w), "mse": wmean(L["mse"], data_w),
                                "expr": wmean(L["expr"], data_w), "swap_expr": wmean(L["expr"], swap_w),
-                               "preserve": wmean(pres, null_w)}
+                               "preserve": wmean(pres, null_w)}, b_out
 
-        out, loss, logs = one_pass(noisy)
+        out, loss, logs, b_out = one_pass(noisy)
         if a["ss_w"] > 0:
             own = out.detach().reshape(out.shape[0], out.shape[1], 64)
+            if self.residual is not None and self.residual["ss_cfg_p"] > 0:
+                # guidance feedback: the runtime feeds back null + cfg*(emo - null); practise with
+                # amplified own-output contexts (base as the null reference) at random cfg 1..max
+                r = self.residual
+                B = own.shape[0]
+                pick = torch.rand(B, device=own.device) < r["ss_cfg_p"]
+                cfg = 1.0 + (r["ss_cfg_max"] - 1.0) * torch.rand(B, device=own.device)
+                cfg = torch.where(pick, cfg, torch.ones_like(cfg)).view(B, 1, 1)
+                own = own + (cfg - 1.0) * (own - b_out.detach().reshape(own.shape))
             prev2 = prev_n.clone()
             prev2[:, 1:] = own[:, :-1]
             prev2 = prev2 * pv[..., None]
-            _o2, loss2, logs2 = one_pass(prev2)
+            _o2, loss2, logs2, _b2 = one_pass(prev2)
             loss = loss + a["ss_w"] * loss2
             logs["ss_frame"] = logs2["frame"]
             logs["ss_expr"] = logs2["expr"]
@@ -348,9 +444,68 @@ def evaluate(model, clips, args, pad, device, offsets_peak, max_clips=48, probe_
     return ev
 
 
+@torch.no_grad()
+def test_voice_eval(model, args, pad, device, offsets_peak, mimi):
+    """Free-run the TEST voice (--test_wav: the streaming pipeline's voice, OOD for the dataset)
+    with every emotion at cfg 1.0 / default / 2.0. This is the deployment-like check the dataset
+    probe cannot give: stability (no runaway), lip-sync preservation and the expression probe."""
+    from qwen_avatar.emotion_preview import audio_features
+    from qwen_avatar.features import load_audio, stack_context
+    k, L = args.context, args.lookahead
+    feats = audio_features(mimi, load_audio(args.test_wav), L, device)      # [n+L,520]
+    x = stack_context(feats.float(), k, torch.as_tensor(pad, device=device))
+    std, mean = model.motion_std.cpu(), model.motion_mean.cpu()
+    cfgs = sorted({1.0, float(args.default_cfg), 2.0})
+    null_fr, worst = {}, 0.0
+    for cfg in cfgs:
+        fr = free_run_ids(model, [x], [NULL_IDX], device, cfg=cfg)[0]
+        null_fr[cfg] = fr
+        worst = max(worst, float(fr.abs().max()))
+    lips, coss, strs = [], [], []
+    for cfg in cfgs:
+        b_ = null_fr[cfg].reshape(-1, 64)
+        vb = b_[1:] - b_[:-1]
+        vb = (vb - vb.mean(0)).flatten()
+        for e in range(1, NUM_EMOTIONS):
+            fr = free_run_ids(model, [x], [e], device, cfg=cfg)[0]
+            worst = max(worst, float(fr.abs().max()))
+            a_ = fr.reshape(-1, 64)
+            va = (a_[1:] - a_[:-1])
+            va = (va - va.mean(0)).flatten()
+            lips.append(float((va * vb).sum() / (va.norm() * vb.norm()).clamp_min(1e-8)))
+            d = (fr.reshape(-1, 32).mean(0).cpu() * std + mean) - \
+                (null_fr[cfg].reshape(-1, 32).mean(0).cpu() * std + mean)
+            off = torch.as_tensor(offsets_peak[e]).float()
+            if float(off.norm()) > 1e-6:
+                coss.append(float(F.cosine_similarity(d, off, dim=0)))
+                strs.append(float(d.norm() / off.norm().clamp_min(1e-8)))
+    return {"ood_max_motion": worst,
+            "ood_stable": bool(np.isfinite(worst) and worst < max(8.0, float(args.motion_clamp))),
+            "ood_lipsync": float(np.mean(lips)),
+            "ood_probe_cos": float(np.nanmean(coss)) if coss else float("nan"),
+            "ood_probe_strength": float(np.nanmean(strs)) if strs else float("nan")}
+
+
+def select_score(ev: dict, select_by: str) -> float:
+    """Higher is better. stable_score (default): expression direction on the TEST voice (falls
+    back to the dataset probe when no test wav), hard-gated by OOD stability and lip-sync, so a
+    free-running runaway can never be exported as best. val_loss: the old behaviour."""
+    if select_by == "val_loss":
+        return -float(ev.get("val_loss", float("inf")))
+    s = float(ev.get("ood_probe_cos", ev.get("probe_cos", float("nan"))))
+    if select_by == "probe_cos":
+        return s
+    if "ood_stable" in ev and not ev["ood_stable"]:
+        return -1e9
+    if "ood_lipsync" in ev and not (ev["ood_lipsync"] >= 0.6):
+        return -1e9
+    st = float(ev.get("ood_probe_strength", ev.get("probe_strength", 1.0)))
+    return s - max(0.0, abs(st - 0.9) - 0.6)
+
+
 # ---------------------------------------------------------------- packs
 
-def pack_from(model, ema, args, base_pack, index, step, ev, data: Path):
+def pack_from(model, ema, args, base_pack, index, step, ev, data: Path, voice_bias=None):
     if ema is not None:
         ema.apply(model)
     st = emotion_state_dict(model)
@@ -364,7 +519,8 @@ def pack_from(model, ema, args, base_pack, index, step, ev, data: Path):
                                "strength": 1.0, "offset": 0.0},
                      offsets=index.get("offsets"), retarget={k: v for k, v in index.get("retarget", {}).items()
                                                              if k not in ("speakers",)},
-                     data=str(data), args=vars(args))
+                     data=str(data), args=vars(args), motion_clamp=args.motion_clamp,
+                     extra={"voice_bias": voice_bias} if voice_bias is not None else None)
 
 
 # ---------------------------------------------------------------- main
@@ -397,6 +553,21 @@ def main():
     ap.add_argument("--p_start0", type=float, default=0.3, help="crops starting at the clip start")
     ap.add_argument("--ctx_noise", type=float, default=0.1, help="noise on the teacher-forced motion context")
     ap.add_argument("--ss_w", type=float, default=0.5, help="scheduled-sampling pass weight")
+    ap.add_argument("--target", default="residual", choices=["residual", "full"],
+                    help="residual (QWEN_EMOTION_V2): emotion = slow displacement on top of the "
+                         "frozen base adapter (voice-independent); full: reproduce the dataset motion")
+    ap.add_argument("--slow_win", type=int, default=12, help="expression (slow) window in steps (~1 s)")
+    ap.add_argument("--ss_cfg_p", type=float, default=0.5,
+                    help="fraction of scheduled-sampling rows fed guidance-amplified own outputs")
+    ap.add_argument("--ss_cfg_max", type=float, default=2.5, help="max guidance in the ss pass")
+    ap.add_argument("--motion_clamp", type=float, default=8.0,
+                    help="runtime clamp on normalized motion stored in the pack (0 = off)")
+    ap.add_argument("--select_by", default="stable_score", choices=["stable_score", "probe_cos", "val_loss"],
+                    help="best-checkpoint score (stable_score gates on OOD stability + lip-sync)")
+    ap.add_argument("--early_stop", type=int, default=8, help="evals without score improvement (0 = off)")
+    ap.add_argument("--no_save_every_eval", dest="save_every_eval", action="store_false",
+                    help="do not keep packs/stepNNNNNN.pt of every evaluation")
+    ap.set_defaults(save_every_eval=True)
     ap.add_argument("--balance_power", type=float, default=0.5, help="0 off, 0.5 = 1/sqrt(freq), 1 balanced")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--grad_clip", type=float, default=1.0)
@@ -487,7 +658,7 @@ def main():
         return args.min_lr_ratio + (1 - args.min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * min(1.0, t)))
 
     ema = WarmupEMA(model, args.ema)
-    step, best = 0, float("inf")
+    step, best, evals_since_best = 0, -float("inf"), 0
     ck = None
     if args.resume != "never":
         cand = Path(args.resume) if args.resume not in ("auto", "") else out / "checkpoints" / "latest.pt"
@@ -498,7 +669,7 @@ def main():
             ema.shadow = {k: v.to(device) for k, v in ck["ema"].items()}
             ema.n = int(ck.get("ema_n", 0))
             step, best = int(ck["step"]), float(ck.get("best", best))
-            log(f"resumed from {cand} at step {step} (best {best:.5f})")
+            log(f"resumed from {cand} at step {step} (best score {best:.5f})")
 
     loss_mod = EmotionLoss(model, base)
     if D.world > 1:
@@ -517,6 +688,19 @@ def main():
     val_batches = [vb.sample(min(32, args.batch)) for _ in range(6)]
     offsets_peak = torch.as_tensor(offs.get("peak") or torch.zeros(NULL_IDX + 1, 32).tolist()).float()
 
+    voice_bias = None
+    if args.target == "residual":
+        voice_bias = compute_voice_bias(base, train_clips, args, pad, device, args.slow_win)
+        om = torch.as_tensor(offs.get("mean") or torch.zeros(NULL_IDX + 1, 32).tolist()).float()
+        off_norm = (om / base.motion_std.cpu()).to(device)                 # [7,32] normalized
+        off_norm = torch.cat([off_norm, off_norm], dim=-1)                 # [7,64] (2 frames/step)
+        loss_mod.residual = {"win": int(args.slow_win), "bias": voice_bias,
+                             "off_norm": off_norm, "ss_cfg_p": float(args.ss_cfg_p),
+                             "ss_cfg_max": float(args.ss_cfg_max)}
+        log(f"target=residual: slow_win={args.slow_win} voice-bias |bias|={float(voice_bias.norm()):.3f} "
+            f"(neutral slow residual of the dataset vs the base adapter); ss guidance p={args.ss_cfg_p} "
+            f"cfg<= {args.ss_cfg_max}")
+
     use_amp = args.amp != "none" and device.type == "cuda"
     amp_dtype = torch.bfloat16 if args.amp == "bf16" else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
@@ -525,7 +709,8 @@ def main():
     params = lora_p + emo_p
     log(f"train: steps={args.steps} batch={args.batch}x{D.world} crop={args.crop} (k={args.context}, "
         f"L={args.lookahead}) lr={args.lr}/{args.lr_emotion} cfg_drop={args.cfg_drop} p_swap={args.p_swap} "
-        f"p_neutral_ctx={args.p_neutral_ctx} amp={args.amp if use_amp else 'off'} device={device}")
+        f"p_neutral_ctx={args.p_neutral_ctx} amp={args.amp if use_amp else 'off'} target={args.target} "
+        f"select_by={args.select_by} motion_clamp={args.motion_clamp} device={device}")
 
     def grid(tag):
         if not (D.main and args.test_wav and args.renderer and args.mimi and Path(args.test_wav).exists()):
@@ -607,29 +792,57 @@ def main():
                 log(gpu_line())
 
         if step % args.eval_every == 0 or step == args.steps:
+            stop = False
             if D.main:
                 ema.apply(model)
                 vl = val_loss(model, base, val_batches, args, device)
                 ev = evaluate(model, val_clips, args, pad, device, offsets_peak)
+                if args.test_wav and args.mimi and Path(args.test_wav).exists() and Path(args.mimi).exists():
+                    try:
+                        if not hasattr(test_voice_eval, "mimi"):
+                            from qwen_avatar.features import load_mimi_encoder as _lme
+                            test_voice_eval.mimi = _lme(args.mimi, device)
+                        ev.update(test_voice_eval(model, args, pad, device, offsets_peak,
+                                                  test_voice_eval.mimi))
+                    except Exception as e_:                               # noqa: BLE001
+                        log(f"test-voice evaluation failed (selection falls back to the dataset "
+                            f"probe): {e_!r}")
                 ema.restore(model)
                 ev.update(vl)
-                is_best = vl["val_loss"] < best
+                score = select_score(ev, args.select_by)
+                is_best = score > best
                 if is_best:
-                    best = vl["val_loss"]
+                    best, evals_since_best = score, 0
+                else:
+                    evals_since_best += 1
                 ev["best"] = best
+                ev["score"] = score
+                ev["select_by"] = args.select_by
                 probe = ev.pop("probe", {})
                 log(f"eval step {step}: " + " ".join(f"{k_}={v_:.4f}" for k_, v_ in ev.items()
-                                                     if isinstance(v_, float)) + (" *best*" if is_best else ""))
+                                                     if isinstance(v_, float)) +
+                    (f" ood_stable={ev['ood_stable']}" if "ood_stable" in ev else "") +
+                    (" *best*" if is_best else ""))
                 log(f"  expression probe (neutral audio, label vs original; data offsets as reference): {probe}")
                 ev["probe"] = probe
                 if metrics_fh:
                     metrics_fh.write(json.dumps({"step": step, "kind": "eval", **ev}) + "\n")
                     metrics_fh.flush()
-                pk = pack_from(model, ema, args, base_pack, index, step, ev, data)
+                pk = pack_from(model, ema, args, base_pack, index, step, ev, data,
+                               voice_bias=voice_bias.cpu().tolist() if voice_bias is not None else None)
                 atomic_torch_save(pk, out / "last.pt")
+                if args.save_every_eval:
+                    (out / "packs").mkdir(exist_ok=True)
+                    atomic_torch_save(pk, out / "packs" / f"step{step:06d}.pt")
                 if is_best:
                     atomic_torch_save(pk, out / "best.pt")
-            D.barrier()
+                if 0 < args.early_stop <= evals_since_best:
+                    log(f"early stop: no {args.select_by} improvement for {evals_since_best} evaluations "
+                        f"(best {best:.4f}); keeping the best checkpoint")
+                    stop = True
+            stop = D.broadcast_flag(stop)
+            if stop:
+                break
 
         if D.main and (step % args.ckpt_every == 0 or step == args.steps):
             st = {k_: v_ for k_, v_ in model.state_dict().items() if k_.startswith("emotion.") or ".lora_" in k_}
@@ -647,11 +860,12 @@ def main():
         pk = torch.load(out / "emotion_adapter.pt", map_location="cpu", weights_only=False)
         info = {"emotion_adapter": str(out / "emotion_adapter.pt"), "from": src.name, "step": pk["step"],
                 "eval": pk["eval"], "base": pk["base"], "lora": {k: v for k, v in pk["lora"].items() if k != "targets"},
-                "defaults": pk["defaults"], "train_clips": len(train_clips), "val_clips": len(val_clips),
+                "defaults": pk["defaults"], "motion_clamp": pk.get("motion_clamp", 0.0),
+                "select_by": args.select_by, "train_clips": len(train_clips), "val_clips": len(val_clips),
                 "counts": index.get("counts"), "time_s": time.time() - t0}
         atomic_write_text(out / "emotion_info.json", json.dumps(info, indent=1, default=str))
         log(f"done in {fmt_s(time.time() - t0)}: {out / 'emotion_adapter.pt'} ({src.name}, step {pk['step']}, "
-            f"val_loss {pk['eval'].get('val_loss', float('nan')):.5f})")
+            f"{args.select_by} {pk['eval'].get('score', float('nan')):.5f})")
         # final grids with the EXPORTED pack, through the runtime loader (LoRA merged)
         if args.test_wav and args.renderer and args.mimi and Path(args.test_wav).exists():
             try:

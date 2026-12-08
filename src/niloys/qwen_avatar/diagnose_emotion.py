@@ -1,0 +1,155 @@
+"""Diagnose the emotion pipeline stage by stage (QWEN_EMOTION_V2), no training.
+
+    python -m qwen_avatar.diagnose_emotion --base weights/adapter/final.pt \
+        --emotion runs/emotion_v1/emotion_adapter.pt --renderer weights/renderer_narrow.pt \
+        --mimi weights/mimi.safetensors --wav tools/test_question.wav --device cuda
+
+For the base adapter and for every emotion label at several guidance values, on the REAL test
+voice, it free-runs the exact runtime step and reports, per run:
+
+    motion   max |normalized motion| and the first step beyond 6 (the runaway detector)
+    render   what the renderer receives (raw motion range) and produces (frame mean/std,
+             near-flat / black / white frames -- the "disappearing video" symptom)
+
+Exit code: 0 = every run stable, 2 = an emotion run is unstable (do not stream that pack),
+1 = usage/loading error.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import torch
+
+_NILOYS = str(Path(__file__).resolve().parent.parent)
+if _NILOYS not in sys.path:
+    sys.path.insert(0, _NILOYS)
+
+from student.model import CausalMotionStudent, StudentConfig                        # noqa: E402
+from qwen_avatar.emotion import (EMOTION_NAMES, NULL_IDX, load_base_pack,           # noqa: E402
+                                 load_emotion_student)
+from qwen_avatar.emotion_preview import audio_features, load_renderer, render_motion  # noqa: E402
+from qwen_avatar.features import load_audio, load_mimi_encoder, stack_context       # noqa: E402
+
+STABLE_MAX = 6.0          # |normalized motion| beyond this = leaving the training range
+FLAT_STD = 0.005          # rendered-frame std below this = a flat (single-colour) frame
+
+
+@torch.no_grad()
+def free_run_emotion(model, x, eid: int, cfg: float):
+    st = model.init_state(1, x.device, torch.float32)
+    ids = torch.tensor([eid], device=x.device)
+    outs = [model.step_ids(x[t:t + 1], st, ids, cfg=cfg) for t in range(x.shape[0])]
+    return torch.stack(outs, 1)[0]                                # [n,2,32] normalized
+
+
+@torch.no_grad()
+def free_run_base(model, x):
+    st = model.init_state(1, x.device, torch.float32)
+    outs = [model.step(x[t:t + 1], st) for t in range(x.shape[0])]
+    return torch.stack(outs, 1)[0]
+
+
+def motion_stats(mn: torch.Tensor):
+    mx = float(mn.abs().max())
+    over = (mn.abs().amax(dim=(1, 2)) > STABLE_MAX).nonzero()
+    first = int(over[0]) if len(over) else -1
+    tail = float(mn[int(0.8 * len(mn)):].abs().mean())
+    return {"max": mx, "first_over": first, "tail_mean": tail,
+            "finite": bool(torch.isfinite(mn).all())}
+
+
+def frame_stats(frames: torch.Tensor):
+    """frames [F,3,H,W] in [0,1] -> flat / black / white counts."""
+    f = frames.reshape(frames.shape[0], -1)
+    std = f.std(1)
+    mean = f.mean(1)
+    return {"mean": float(mean.mean()), "std": float(std.mean()),
+            "flat": int((std < FLAT_STD).sum()), "black": int((mean < 0.02).sum()),
+            "white": int((mean > 0.98).sum()), "n": int(frames.shape[0])}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--emotion", default="", help="trained emotion pack (optional)")
+    ap.add_argument("--renderer", required=True)
+    ap.add_argument("--mimi", required=True)
+    ap.add_argument("--wav", required=True)
+    ap.add_argument("--cfg", default="", help="comma list (default: 1.0, pack default, 2.0)")
+    ap.add_argument("--seconds", type=float, default=12.0)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    a = ap.parse_args()
+    dev = torch.device(a.device)
+
+    base_pack = load_base_pack(a.base)
+    af = base_pack["audio_features"]
+    k, L = int(af["context"]), int(af["lookahead"])
+    D, _ = load_renderer(a.renderer, dev)
+    mimi = load_mimi_encoder(a.mimi, dev)
+    pcm = load_audio(a.wav)[: int(a.seconds * 24000)]
+    x = stack_context(audio_features(mimi, pcm, L, dev).float(), k,
+                      torch.as_tensor(af["pad"], device=dev))
+    print(f"[diagnose] {a.wav}: {x.shape[0]} steps ({x.shape[0] * 0.08:.1f} s), device {dev}")
+
+    rows = []
+
+    def run(tag, pred_n: torch.Tensor, denorm):
+        ms = motion_stats(pred_n)
+        raw = denorm(pred_n).reshape(-1, 32)
+        fr = render_motion(D, raw)
+        fs = frame_stats(fr)
+        stable = ms["finite"] and ms["max"] < STABLE_MAX + 2.0
+        rows.append((tag, ms, fs, stable))
+        print(f"[diagnose] {tag:22s} max|m|={ms['max']:8.2f} first>6 step={ms['first_over']:5d} "
+              f"tail|m|={ms['tail_mean']:7.2f} | renderer in [{float(raw.min()):9.1f},{float(raw.max()):9.1f}] "
+              f"| frames mean={fs['mean']:.3f} std={fs['std']:.4f} flat={fs['flat']}/{fs['n']} "
+              f"black={fs['black']} white={fs['white']}")
+        return stable
+
+    # 1 the ORIGINAL adapter: the reference (must be stable and well rendered)
+    bm = CausalMotionStudent(StudentConfig(**base_pack["cfg"]))
+    bm.load_state_dict(base_pack["model"])
+    bm = bm.to(dev).eval()
+    base_ok = run("BASE original adapter", free_run_base(bm, x), bm.denorm_motion)
+
+    # 2 the emotion pack per label x guidance
+    emo_ok, ran = True, False
+    if a.emotion:
+        ran = True
+        model, _c, _bp, ep = load_emotion_student(a.base, a.emotion, dev)
+        dflt = float((ep.get("defaults") or {}).get("cfg_scale", 1.5))
+        cfgs = sorted({float(v) for v in a.cfg.split(",") if v.strip()} or {1.0, dflt, 2.0})
+        clamp = float(ep.get("motion_clamp") or 0.0)
+        print(f"[diagnose] emotion pack step {ep.get('step')}, motion_clamp={clamp:g}, cfgs {cfgs}")
+        for cfg in cfgs:
+            for e in [NULL_IDX] + list(range(1, 6)):
+                tag = f"{EMOTION_NAMES.get(e, 'none')} cfg {cfg:g}"
+                emo_ok &= run(tag, free_run_emotion(model, x, e, cfg), model.denorm_motion)
+
+    print("\n[diagnose] summary")
+    if not base_ok:
+        print("  DIAGNOSIS: the ORIGINAL adapter is already unstable on this audio -- the problem "
+              "is the base adapter / renderer / audio, NOT the emotion pack.")
+    if ran:
+        unstable = [t for t, ms, fs, ok in rows[1:] if not ok]
+        flat = [t for t, ms, fs, ok in rows[1:] if fs["flat"] > fs["n"] // 2]
+        if unstable:
+            print(f"  DIAGNOSIS: the emotion adapter's free-running motion runs away for "
+                  f"{unstable} (guidance feedback compounds). Do NOT stream this pack; retrain "
+                  f"with --target residual (it trains guidance feedback and selects by stability).")
+        elif flat:
+            print(f"  DIAGNOSIS: motion is in range but {flat} render flat frames -- the renderer "
+                  f"cannot draw this motion (re-distil it with notebook 06).")
+        else:
+            print("  DIAGNOSIS: every run is stable and rendered -- the pack is safe to stream.")
+    return 0 if (base_ok and emo_ok) else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:                                      # noqa: BLE001
+        print(f"[diagnose] error: {e!r}", file=sys.stderr)
+        sys.exit(1)

@@ -336,10 +336,24 @@ So the proven recipe is **mapped onto the causal student** (`src/niloys/qwen_ava
 | wav2vec audio features | raw audio re-encoded with the **exact runtime Mimi path** (+ the adapter's augmentation variants) |
 | 2×3 test grids | 2×3 grids through the exact runtime path + an "expression probe" metric on neutral audio |
 
+**Voice independence and stability (QWEN_EMOTION_V2).** The dataset's voice is NOT the streaming voice
+(Qwen3-TTS), and the avatar receives only PCM audio — there is no speaker/voice conditioning anywhere in
+the pipeline to reuse. So the dataset voice is kept out of the training target instead (`TARGET = "residual"`,
+the default): the fast, frame-to-frame lip-sync comes from the **frozen base adapter's own output** on the
+same audio, and the emotion label only adds the slow (~1 s) expression displacement (brows, eyes, mouth
+corners), measured against the neutral clips so the dataset-voice bias cancels. Free-running with guidance
+is *trained* (guidance-amplified feedback in the scheduled-sampling pass) and *tested* (the test-voice
+evaluation: stability + lip-sync + expression probe at guidance 1.0/1.5/2.0); the best checkpoint is picked
+by that test-voice score, a pack is kept at **every** evaluation (`runs/<run>/packs/`), and a runtime
+motion clamp stored in the pack stops any residual runaway. A pack that fails the stability gate in
+Section 9 is not exported.
+
 **Pod:** one NVIDIA GPU ≥ 16 GB free (stop Aiden first if it shares the GPU), `/workspace` volume.
 **Emotion dataset** (the one used for PersonaPlex), e.g. `/workspace/emotion_dataset/`:
 `motion/<stem>.pt` (`[T,32]` motion latents, 25 fps) and the audio — `videos_512/<stem>.mp4` (its audio track is used)
-or `wav/<stem>.wav`. Stems like `M003_angry_level_2_018` (emotion + speaker are read from the name).
+or `wav/<stem>.wav`. The emotion is read from the stem (e.g. `M003_angry_level_2_018` or `clip_00001_angry`).
+If a stem also carries an actor id (`M003_…`), per-actor neutral statistics are used for retargeting;
+without one, a single face actor is assumed and the global neutral statistics are used.
 
 **Time:** data preparation ~10-30 min (Mimi features for every clip), training ~30-60 min (12k steps).
 **Output:** `emotion_adapter.pt` (≈ 10 MB). Next: `06_train_emotion_renderer.ipynb`, then notebook 04 with `USE_EMOTION = True`.
@@ -384,7 +398,7 @@ N_AUG      = -1               # audio augmentation variants; -1 = the same as th
 VAL_PCT    = 4.0              # held-out clips (%)
 MAX_CLIPS  = 0                # 0 = all; e.g. 300 for a quick trial run
 
-# ---- training (PersonaPlex EMOTION_V5 defaults)
+# ---- training (PersonaPlex EMOTION_V5 defaults + QWEN_EMOTION_V2 stability/voice fixes)
 STEPS         = 12000
 WARMUP        = 300           # learning-rate warmup steps
 BATCH         = 48            # crops per GPU per step
@@ -394,13 +408,23 @@ LORA_ALPHA    = 64
 LR            = 1e-4          # LoRA
 LR_EMOTION    = 2e-4          # emotion conditioner (x2, as PersonaPlex)
 CFG_DROP      = 0.2           # null-emotion dropout (classifier-free guidance)
-P_SWAP        = 0.3           # audio-swap decorrelation
+TARGET        = "residual"    # "residual" (default: emotion = slow displacement on top of the frozen
+                              # base adapter -> the DATASET's voice never enters the target; lip sync
+                              # always comes from the base adapter) | "full" (the old behaviour)
+SLOW_WIN      = 12            # expression (slow) window in steps (~1 s)
+P_SWAP        = 0.5           # audio-swap decorrelation (with residual targets any audio fits any label)
 W_SWAP        = 2.0
-W_EXPR        = 1.0           # clip-level expression loss
+W_EXPR        = 1.0           # clip-level expression loss (target "full" only)
 P_NEUTRAL_CTX = 0.5           # emotional samples start from a neutral motion context
 W_PRESERVE    = 1.0           # null row == original adapter
 BALANCE_POWER = 0.5           # 1/sqrt(freq) class re-weighting
 DEFAULT_CFG   = 1.5           # emotion guidance stored in the pack (runtime default)
+SS_CFG_P      = 0.5           # scheduled-sampling rows fed guidance-amplified own outputs
+SS_CFG_MAX    = 2.5           # their max guidance (free-running with guidance is trained, not just tested)
+MOTION_CLAMP  = 8.0           # runtime clamp on normalized motion stored in the pack (0 = off)
+SELECT_BY     = "stable_score"  # best checkpoint: test-voice probe gated by stability + lip-sync
+                              # ("probe_cos" = ungated, "val_loss" = the old behaviour)
+EARLY_STOP    = 8             # evaluations without score improvement (0 = train all STEPS)
 EVAL_EVERY    = 500
 GRID_EVERY    = 2000          # render a 2x3 emotion grid every N steps (0 = only at the end)
 NUM_GPUS      = 1             # >1: torchrun DDP on the visible GPUs
@@ -425,7 +449,8 @@ print("Configuration loaded. Next: run the helper cell.")
     "scripts/env.sh", "scripts/setup_env.sh", "scripts/prepare_student.sh",
     "src/niloys/qwen_avatar/emotion.py", "src/niloys/qwen_avatar/emotion_data.py",
     "src/niloys/qwen_avatar/train_emotion.py", "src/niloys/qwen_avatar/emotion_preview.py",
-    "src/niloys/qwen_avatar/test_emotion.py", "src/niloys/qwen_avatar/engine.py",
+    "src/niloys/qwen_avatar/test_emotion.py", "src/niloys/qwen_avatar/diagnose_emotion.py",
+    "src/niloys/qwen_avatar/engine.py",
     "src/niloys/student/model.py", "tools/test_question.wav"]))),
 ("code", ENV_CELL),
 ("code", WEIGHTS_CELL.replace("EXTRA_ASSETS\n", "")),
@@ -509,9 +534,12 @@ if RESTART and RUN.exists() and not job_running("train_emotion"):
 RUN.mkdir(parents=True, exist_ok=True)
 args = (f"--data {shlex.quote(str(DATA))} --base {shlex.quote(str(ADAPTER))} --out {shlex.quote(str(RUN))} "
         f"--steps {STEPS} --warmup {WARMUP} --batch {BATCH} --crop {CROP} --rank {LORA_RANK} --alpha {LORA_ALPHA} "
-        f"--lr {LR} --lr_emotion {LR_EMOTION} --cfg_drop {CFG_DROP} --p_swap {P_SWAP} --w_swap {W_SWAP} "
+        f"--lr {LR} --lr_emotion {LR_EMOTION} --cfg_drop {CFG_DROP} --target {TARGET} --slow_win {SLOW_WIN} "
+        f"--p_swap {P_SWAP} --w_swap {W_SWAP} "
         f"--w_expr {W_EXPR} --p_neutral_ctx {P_NEUTRAL_CTX} --w_preserve {W_PRESERVE} "
-        f"--balance_power {BALANCE_POWER} --default_cfg {DEFAULT_CFG} --eval_every {EVAL_EVERY} "
+        f"--balance_power {BALANCE_POWER} --default_cfg {DEFAULT_CFG} --ss_cfg_p {SS_CFG_P} "
+        f"--ss_cfg_max {SS_CFG_MAX} --motion_clamp {MOTION_CLAMP} --select_by {SELECT_BY} "
+        f"--early_stop {EARLY_STOP} --eval_every {EVAL_EVERY} "
         f"--ckpt_every {EVAL_EVERY} --grid_every {GRID_EVERY} --test_wav {shlex.quote(str(TEST))} "
         f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --device cuda')
 if int(NUM_GPUS) > 1:
@@ -535,7 +563,9 @@ pr = last_match(RUN / "train.log", r"expression probe")
 if ev:
     print("\nlast evaluation:\n  " + ev.split("[emotion] ", 1)[-1] + ("\n  " + pr.split("[emotion] ", 1)[-1] if pr else ""))
     print("  probe: cos = direction of the motion an emotion label adds on NEUTRAL audio vs the data's expression\n"
-          "         (-> 1 is good), strength = its size relative to the data (~0.5-1.5 is good).")
+          "         (-> 1 is good), strength = its size relative to the data (~0.5-1.5 is good).\n"
+          "  ood_*: the same on the TEST voice (the streaming pipeline's voice) with stability +\n"
+          "         lip-sync gates; score = the checkpoint-selection score (higher is better).")
 grids = sorted((RUN / "grids").glob("*.mp4"), key=lambda p: p.stat().st_mtime) if (RUN / "grids").exists() else []
 if grids:
     print(f"\nnewest grid: {grids[-1].name}  (panels: neutral happy sad / angry surprise disgust, same audio)")
@@ -554,11 +584,17 @@ if rc is not None:
     ok(f"Training finished: {RUN / 'emotion_adapter.pt'}")
 '''),
 ("markdown", r'''
-## 9 · Evaluate the trained adapter
-The pack is loaded exactly like the service loads it (LoRA merged, CUDA graph), then 2×3 grids are rendered on the test
-audio at guidance 1.0 / 1.5 / 2.0. **Judge:** every panel speaks in sync with the audio; the labels differ visibly
-(brows, eyes, mouth corners); `none` (not shown) is the original avatar. If expressions are weak, use a higher
-`EMOTION_CFG` at runtime (or `EMOTION_OFFSET` 0.3-0.6) before retraining.
+## 9 · Evaluate the trained adapter (with the stability gate)
+The pack is loaded exactly like the service loads it (LoRA merged, CUDA graph). Then, in order:
+
+1. **Runtime test** (`test_emotion`): architecture + the stability gate on the TEST voice -- every emotion at
+   guidance 1.0 / default / 2.0 must free-run without a motion runaway and keep its lip-sync. A pack that
+   fails here would break the video at runtime (frames disappear) and **must not be exported**.
+2. **Diagnose** (`diagnose_emotion`): the same free-runs plus what the renderer receives and produces
+   (flat / black / white frame counts), for the base adapter and every emotion.
+3. **2×3 grids** on the test audio at guidance 1.0 / 1.5 / 2.0. **Judge:** every panel speaks in sync;
+   the labels differ visibly (brows, eyes, mouth corners); `none` (not shown) is the original avatar.
+   If expressions are weak, use a higher `EMOTION_CFG` at runtime (or `EMOTION_OFFSET` 0.3-0.6) before retraining.
 '''),
 ("code", r'''
 header("Section 9 · Evaluate")
@@ -567,9 +603,18 @@ PACK = RUN / "emotion_adapter.pt"
 if not PACK.exists():
     fail("No emotion_adapter.pt yet: finish Section 8.")
 rc, out = psh(f'"$PY" -m qwen_avatar.test_emotion --base {shlex.quote(str(ADAPTER))} '
-              f'--emotion {shlex.quote(str(PACK))} --device cuda', check=False)
+              f'--emotion {shlex.quote(str(PACK))} --device cuda '
+              f'--wav {shlex.quote(str(TEST))} --mimi "$W/mimi.safetensors"', check=False)
 if rc != 0:
-    fail("The trained pack failed the runtime test (output above).")
+    fail("The trained pack failed the runtime/stability test (output above): motion runs away or "
+         "lip-sync is lost on the test voice. Do NOT stream it. Check the per-evaluation packs in "
+         f"{RUN}/packs (an earlier step may pass), or retrain.")
+rc, out = psh(f'"$PY" -m qwen_avatar.diagnose_emotion --base {shlex.quote(str(ADAPTER))} '
+              f'--emotion {shlex.quote(str(PACK))} --renderer "$W/renderer_narrow.pt" '
+              f'--mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} --device cuda', check=False)
+if rc != 0:
+    fail("diagnose_emotion found an unstable run (output above): do NOT export or stream this pack.")
+ok("Stability gate passed: no motion runaway, lip-sync preserved on the test voice.")
 EVAL_DIR = RUN / "final_grids"
 psh(f'"$PY" -m qwen_avatar.emotion_preview --base {shlex.quote(str(ADAPTER))} --emotion {shlex.quote(str(PACK))} '
     f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} '

@@ -226,8 +226,13 @@ def main():
     log(f"{len(clips)} clips usable, skipped {skipped}")
 
     stats = speaker_stats([(c["emotion"], c["speaker"], c["motion"]) for c in clips])
-    log(f"speaker neutral stats: {len(stats['speakers'])} speakers, global neutral frames "
-        f"{stats['global'][2]}; retarget={a.retarget}")
+    if stats["speakers"]:
+        log(f"speaker neutral stats: {len(stats['speakers'])} speakers, global neutral frames "
+            f"{stats['global'][2]}; retarget={a.retarget}")
+    else:
+        log(f"no speaker ids in the file names: a single face actor is assumed, so the GLOBAL "
+            f"neutral statistics ({stats['global'][2]} neutral frames) are the per-speaker ones; "
+            f"retarget={a.retarget}")
 
     # ---- pass 2: audio, alignment, retarget, features
     spec = {"variants": variants, "feat_dim": FEAT_DIM, "mimi_sha256": mimi_sha, "mimi": str(a.mimi),

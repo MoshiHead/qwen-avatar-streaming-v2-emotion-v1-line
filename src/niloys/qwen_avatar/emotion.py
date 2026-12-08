@@ -351,16 +351,21 @@ class EmotionMotionStudent(CausalMotionStudent):
         self.register_buffer("rt_emotion", torch.tensor(NULL_IDX, dtype=torch.long), persistent=False)
         self.register_buffer("rt_cfg", torch.tensor(1.0), persistent=False)
         self.register_buffer("rt_strength", torch.tensor(1.0), persistent=False)
+        # safety clamp on NORMALIZED motion (0 = off; stored in the pack as "motion_clamp").
+        # A buffer (read as a tensor, never via float()) so a captured CUDA graph keeps working.
+        self.register_buffer("rt_clamp", torch.tensor(0.0), persistent=False)
 
     # ---- runtime controls (call from the thread that runs the model, between steps)
     @torch.no_grad()
-    def set_runtime(self, emotion=None, cfg_scale=None, strength=None):
+    def set_runtime(self, emotion=None, cfg_scale=None, strength=None, clamp=None):
         if emotion is not None:
             self.rt_emotion.fill_(emotion_index(emotion))
         if cfg_scale is not None:
             self.rt_cfg.fill_(float(cfg_scale))
         if strength is not None:
             self.rt_strength.fill_(float(strength))
+        if clamp is not None:
+            self.rt_clamp.fill_(max(0.0, float(clamp)))
 
     # ---- trunk with emotion
     def _trunk(self, x, ids, strength, run_block):
@@ -423,9 +428,13 @@ class EmotionMotionStudent(CausalMotionStudent):
             null, emo = out[:B], out[B:2 * B]
             c = cfg if torch.is_tensor(cfg) else torch.as_tensor(float(cfg), device=out.device)
             g = null + c.to(out.dtype) * (emo - null)                   # [B,1,64]
-            fb = g.repeat(R, 1, 1)                                      # every row continues from what is shown
         else:
-            g, fb = out, out
+            g = out
+        # clamp the SHOWN motion (and therefore the feedback) to +/- rt_clamp (normalized
+        # units) when enabled: a runaway cannot compound across steps. Graph-safe: rt_clamp is
+        # read as a tensor and both branches of where() are evaluated (no host sync).
+        g = torch.where(self.rt_clamp > 0, g.clamp(min=-self.rt_clamp, max=self.rt_clamp), g)
+        fb = g.repeat(R, 1, 1) if R > 1 else g                          # rows continue from what is shown
         if fixed:
             state["prev_motion"].copy_(fb.detach())
             state["steps"].add_(1)
@@ -494,8 +503,9 @@ def emotion_state_dict(model: nn.Module) -> dict:
 
 def make_pack(state: dict, *, base_path, base_pack, lora: dict, step: int, ev: dict,
               defaults: dict, offsets: dict | None = None, retarget: dict | None = None,
-              data: str = "", args: dict | None = None) -> dict:
-    return {
+              data: str = "", args: dict | None = None, motion_clamp: float = 0.0,
+              extra: dict | None = None) -> dict:
+    pack = {
         "type": PACK_TYPE, "version": PACK_VERSION, "marker": MARKER,
         "state": state, "step": int(step), "eval": ev or {},
         "lora": dict(lora),
@@ -505,9 +515,12 @@ def make_pack(state: dict, *, base_path, base_pack, lora: dict, step: int, ev: d
                  "step": base_pack.get("step"), "cfg": dict(base_pack["cfg"]),
                  "audio_features": {k: v for k, v in (base_pack.get("audio_features") or {}).items() if k != "pad"}},
         "defaults": dict(defaults),
+        "motion_clamp": float(motion_clamp),
         "offsets": offsets or {}, "retarget": retarget or {},
         "data": str(data), "args": args or {}, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    pack.update(extra or {})
+    return pack
 
 
 def load_emotion_pack(path) -> dict:
@@ -544,10 +557,12 @@ def load_emotion_student(base_path, emotion_path, device="cpu", merge: bool = Tr
         p.requires_grad_(False)
     d = epack.get("defaults") or {}
     model.set_runtime(emotion=d.get("emotion", "none"), cfg_scale=d.get("cfg_scale", 1.0),
-                      strength=d.get("strength", 1.0))
+                      strength=d.get("strength", 1.0),
+                      clamp=float(epack.get("motion_clamp") or 0.0))
     if verbose:
         print(f"[emotion] adapter {Path(emotion_path).name}: step {epack.get('step')} | LoRA r={lo['rank']} "
-              f"a={lo['alpha']} ({'merged ' + str(n) + ' layers' if merge else 'unmerged'}) | defaults {d}",
+              f"a={lo['alpha']} ({'merged ' + str(n) + ' layers' if merge else 'unmerged'}) | defaults {d}"
+              + (f" | motion_clamp {float(epack.get('motion_clamp') or 0.0):g}" if epack.get("motion_clamp") else ""),
               flush=True)
     return model, model.cfg, base_pack, epack
 

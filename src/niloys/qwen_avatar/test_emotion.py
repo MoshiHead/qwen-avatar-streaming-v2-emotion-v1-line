@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
+import math
 import os
 import sys
 import tempfile
@@ -36,7 +38,7 @@ for _p in (str(_NILOYS), str(_NILOYS / "live")):
 os.environ.setdefault("DESIGN_A_DIR", str(_NILOYS))
 
 from student.model import CausalMotionStudent, StudentConfig                        # noqa: E402
-from qwen_avatar.emotion import (NULL_IDX, EmotionMotionStudent, LoRALinear,         # noqa: E402
+from qwen_avatar.emotion import (EMOTION_NAMES, NULL_IDX, EmotionMotionStudent, LoRALinear,  # noqa: E402
                                  apply_emotion_lora, build_from_base, emotion_state_dict,
                                  load_emotion_student, make_pack, merge_lora)
 
@@ -46,6 +48,10 @@ OK = []
 def check(name, cond, detail=""):
     OK.append(bool(cond))
     print(f"  [{'PASS' if cond else 'FAIL'}] {name} {detail}", flush=True)
+
+
+def _mean(v):
+    return sum(v) / max(1, len(v))
 
 
 def synthetic_base(path: Path, k: int = 2, L: int = 2):
@@ -89,6 +95,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="", help="real base adapter (default: synthetic small student)")
     ap.add_argument("--emotion", default="", help="a trained emotion pack to check as well")
+    ap.add_argument("--wav", default="", help="test voice wav (with --mimi: stability + lip-sync gate)")
+    ap.add_argument("--mimi", default="", help="weights/mimi.safetensors (needed by --wav)")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--steps", type=int, default=40)
     a = ap.parse_args()
@@ -139,6 +147,18 @@ def main():
     em.set_runtime(emotion="angry", cfg_scale=1.7, strength=1.2)
     d = (run_steps(em, X, fixed=True) - run_steps(em, X)).abs().max().item()
     check("3 step_fixed(graph path) == step, cfg 1.7 strength 1.2", d < tol, f"max|d|={d:.2e}")
+
+    # 3c motion clamp: bounded output even on extreme input, graph path == eager, off == unchanged
+    em.set_runtime(emotion="angry", cfg_scale=2.5, clamp=1.5)
+    out_c = run_steps(em, X)
+    check("3c clamp bounds the shown motion", float(out_c.abs().max()) <= 1.5 + 1e-5,
+          f"max|out|={float(out_c.abs().max()):.3f}")
+    d = (run_steps(em, X, fixed=True) - out_c).abs().max().item()
+    check("3d clamped graph path == eager", d < tol, f"max|d|={d:.2e}")
+    em.set_runtime(emotion="angry", cfg_scale=1.7, strength=1.2, clamp=0.0)
+    d = (run_steps(em, X) - run_steps(em, X, fixed=True)).abs().max().item()
+    check("3e clamp off: unchanged output", d < tol, f"max|d|={d:.2e}")
+    em.set_runtime(clamp=None)
 
     # guidance arithmetic: out = null + s (emo - null) == step_ids with cfg
     o1 = run_steps(em, X, ids=torch.tensor([3], device=dev), cfg=1.0)
@@ -242,6 +262,8 @@ def main():
     if a.emotion:
         tm, _c, _bp, ep = load_emotion_student(a.base or base_path, a.emotion, dev)
         print(f"  [info] trained pack step {ep.get('step')} eval { {k: v for k, v in (ep.get('eval') or {}).items() if not isinstance(v, dict)} }")
+        check("8a pack carries a motion clamp", float(ep.get("motion_clamp") or 0.0) > 0.0,
+              f"motion_clamp={ep.get('motion_clamp')}")
         with torch.no_grad():
             res = {}
             for e in ("none", "neutral", "happy", "sad", "angry", "surprise", "disgust"):
@@ -249,7 +271,124 @@ def main():
                 res[e] = drive(tm, False).reshape(-1, 32).mean(0)
             for e in list(res)[1:]:
                 print(f"  [info] {e:9s} mean displacement vs none: {float((res[e] - res['none']).norm()):.4f}")
+            if float(ep.get("motion_clamp") or 0.0) > 0:
+                mc = float(ep["motion_clamp"]) * float(tm.motion_std.max())
+                big = {e: float((res[e] - res["none"]).norm()) for e in res if e != "none"}
+                check("8b clamp keeps OOD-noise displacements bounded", all(v < 8 * mc for v in big.values()),
+                      f"max={max(big.values()):.1f} vs 8x clamp {8 * mc:.1f}")
         check("8 trained pack loads and runs", all(torch.isfinite(v).all() for v in res.values()))
+
+    # 9 stability + lip-sync on the REAL test voice (the deployment input distribution)
+    if a.emotion and a.wav and a.mimi:
+        from qwen_avatar.emotion_preview import audio_features
+        from qwen_avatar.features import load_audio, load_mimi_encoder, stack_context
+        mimi = load_mimi_encoder(a.mimi, dev)
+        af = base_pack["audio_features"]
+        k, L = int(af["context"]), int(af["lookahead"])
+        x = stack_context(audio_features(mimi, load_audio(a.wav), L, dev).float(), k,
+                          torch.as_tensor(af["pad"], device=dev))
+        offs = ep.get("offsets") or {}
+        peak = torch.as_tensor(offs.get("peak") or torch.zeros(7, 32).tolist()).float()
+        dcfg = float((ep.get("defaults") or {}).get("cfg_scale", 1.5))
+        lim = max(8.0, float(ep.get("motion_clamp") or 0.0)) + 1.0
+
+        def free(e, cfg):
+            st = tm.init_state(1, dev, torch.float32)
+            ids = torch.tensor([e], device=dev)
+            with torch.no_grad():
+                return torch.stack([tm.step_ids(x[t:t + 1], st, ids, cfg=cfg) for t in range(x.shape[0])], 1)[0]
+
+        worst, lips, dsp = 0.0, [], {}
+        with torch.no_grad():
+            for cfg in sorted({1.0, dcfg, 2.0}):
+                nul = free(NULL_IDX, cfg)
+                worst = max(worst, float(nul.abs().max()))
+                vb = nul.reshape(-1, 64)
+                vb = vb[1:] - vb[:-1]
+                vb = (vb - vb.mean(0)).flatten()
+                for e in range(1, 6):
+                    fr = free(e, cfg)
+                    worst = max(worst, float(fr.abs().max()))
+                    va = fr.reshape(-1, 64)
+                    va = va[1:] - va[:-1]
+                    va = (va - va.mean(0)).flatten()
+                    lips.append(float((va * vb).sum() / (va.norm() * vb.norm()).clamp_min(1e-8)))
+                    dsp[e] = dsp.get(e, 0.0) + float((fr.reshape(-1, 32).mean(0).cpu() -
+                                                      nul.reshape(-1, 32).mean(0).cpu()).norm()) / 3.0
+        print(f"  [info] test voice: max|motion|={worst:.2f} (limit {lim:.1f}), "
+              f"lip-sync vel corr={_mean(lips):.3f}, displacements "
+              + json.dumps({EMOTION_NAMES[e]: round(v, 1) for e, v in dsp.items()}))
+        check("9a stable on the test voice (no runaway)", math.isfinite(worst) and worst < lim,
+              f"max|motion|={worst:.2f}")
+        check("9b lip-sync preserved on the test voice", _mean(lips) >= 0.6,
+              f"vel corr={_mean(lips):.3f}")
+        ok_off = {e: float(peak[e].norm()) for e in range(1, 6) if float(peak[e].norm()) > 1e-6}
+        if ok_off:
+            ratio = max(dsp[e] / ok_off[e] for e in ok_off)
+            check("9c expression size within 4x the data offsets", ratio < 4.0, f"max ratio={ratio:.2f}")
+
+    # 10 residual target + checkpoint selection (CPU math, no training)
+    try:
+        from qwen_avatar.train_emotion import select_score, slow_component
+        x10 = torch.arange(2 * 10 * 4, dtype=torch.float32).reshape(2, 10, 4)
+        m10 = torch.ones(2, 10, dtype=torch.bool)
+        m10[0, -3:] = False
+        s1 = slow_component(x10, m10, 1)
+        check("10a slow win=1 is identity", torch.equal(s1, x10))
+        s3 = slow_component(x10, m10, 3)
+        mid = (x10[0, 4] + x10[0, 5] + x10[0, 6]) / 3.0
+        check("10b slow averages the window", torch.allclose(s3[0, 5], mid, atol=1e-5),
+              f"max|d|={float((s3[0, 5] - mid).abs().max()):.2e}")
+        # masked-out tail: a masked frame is estimated from its valid neighbours only
+        # (position 7 sees frames 6,7,8 with mask 1,0,0 -> exactly frame 6, never averaged with 0)
+        check("10c masked frames are excluded", torch.allclose(s3[0, 7], x10[0, 6], atol=1e-5),
+              f"max|d|={float((s3[0, 7] - x10[0, 6]).abs().max()):.2e}")
+        ev_good = {"probe_cos": 0.8, "ood_stable": True, "ood_lipsync": 0.9,
+                   "ood_probe_cos": 0.85, "ood_probe_strength": 0.9, "val_loss": 1.0}
+        check("10d stable_score prefers the better probe",
+              select_score(ev_good, "stable_score") > select_score({**ev_good, "ood_probe_cos": 0.5},
+                                                                   "stable_score"))
+        check("10e an unstable pack can never be best",
+              select_score({**ev_good, "ood_stable": False}, "stable_score") < -1e8)
+        check("10f bad lip-sync can never be best",
+              select_score({**ev_good, "ood_lipsync": 0.2}, "stable_score") < -1e8)
+        check("10g val_loss mode keeps the old behaviour",
+              select_score({"val_loss": 0.5}, "val_loss") > select_score({"val_loss": 0.9}, "val_loss"))
+        # 10h EmotionLoss forward/backward in BOTH modes on the synthetic student (shapes, finite
+        # loss, gradients only in LoRA/emotion) -- incl. the guidance-feedback ss pass
+        from qwen_avatar.train_emotion import EmotionLoss
+        from qwen_avatar.emotion import base_model_from_pack
+        tm10 = build_from_base(base_pack)
+        apply_emotion_lora(tm10, rank=8, alpha=16, dropout=0.0, verbose=False)
+        tm10 = tm10.to(dev)
+        bs10 = base_model_from_pack(base_pack).to(dev).eval()
+        lm10 = EmotionLoss(tm10, bs10)
+        B10, T10 = 3, 12
+        x10b = torch.randn(B10, T10, cfg.helium_dim, device=dev)
+        y10b = torch.randn(B10, T10, 2, 32, device=dev)
+        p10b = torch.randn(B10, T10, 64, device=dev)
+        pv10 = torch.ones(B10, T10, dtype=torch.bool, device=dev)
+        m10b = torch.ones(B10, T10, dtype=torch.bool, device=dev)
+        ids10 = torch.tensor([1, NULL_IDX, 3], device=dev)
+        dw10 = torch.tensor([1.0, 0.0, 1.0], device=dev)
+        nw10 = torch.tensor([0.0, 1.0, 0.0], device=dev)
+        sw10 = torch.zeros(B10, device=dev)
+        a10 = {"w_l1": 0.5, "w_vel": 2.0, "w_expr": 1.0, "w_swap": 2.0, "w_preserve": 1.0, "ss_w": 0.5}
+        for mode, res in (("residual", {"win": 3, "bias": torch.zeros(64, device=dev),
+                                        "off_norm": torch.zeros(7, 64, device=dev),
+                                        "ss_cfg_p": 0.5, "ss_cfg_max": 2.0}), ("full", None)):
+            tm10.zero_grad(set_to_none=True)
+            lm10.residual = res
+            loss10, logs10 = lm10(x10b, p10b, p10b, pv10, y10b, m10b, ids10, dw10, nw10, sw10, a10)
+            loss10.backward()
+            bad10 = [n for n, p in tm10.named_parameters()
+                     if p.grad is not None and not (".lora_" in n or n.startswith("emotion."))]
+            keys10 = {"frame", "mse", "expr", "swap_expr", "preserve", "ss_frame", "ss_expr"}
+            check(f"10h {mode}: finite loss, grads only in LoRA/emotion",
+                  bool(torch.isfinite(loss10)) and not bad10 and keys10 <= set(logs10),
+                  f"loss={float(loss10):.3f} bad={bad10[:3]}")
+    except ImportError as e10:
+        print(f"  [info] residual/selection tests skipped: {e10}")
 
     n_ok = sum(OK)
     print(f"[test_emotion] {n_ok}/{len(OK)} checks passed", flush=True)
