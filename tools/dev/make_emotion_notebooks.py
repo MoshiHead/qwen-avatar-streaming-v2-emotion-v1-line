@@ -634,7 +634,8 @@ if not PACK.exists():
 if RESELECT_PACKS:
     rc, out = psh(f'"$PY" -m qwen_avatar.reselect_emotion --base {shlex.quote(str(ADAPTER))} '
                   f'--run {shlex.quote(str(RUN))} --test_wav {shlex.quote(str(TEST))} '
-                  f'--mimi "$W/mimi.safetensors" --device cuda --apply', check=False)
+                  f'--mimi "$W/mimi.safetensors" --device cuda --apply --apply_clamp {MOTION_CLAMP:g}',
+                  check=False)
     if rc == 0:
         ok("Re-selection: the best pack by the current metrics is applied (see the table above).")
     elif rc == 2:
@@ -669,20 +670,22 @@ else:
     info("Runtime clamp: the service applies the pack's motion clamp. If diagnose reports the clamp is "
          "CLIPPING the expression, run it with --emotion_clamp <recommended value> (0 = off).")
 EVAL_DIR = RUN / "final_grids"
+# quiet=False: each render prints its per-panel line with max|motion| / raw|max| / clipped=%,
+# which is the evidence for whether the clamp is cutting the expression.
 psh(f'"$PY" -m qwen_avatar.emotion_preview --base {shlex.quote(str(ADAPTER))} --emotion {shlex.quote(str(PACK))} '
     f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} '
-    f'--out {shlex.quote(str(EVAL_DIR))} --cfg {DEFAULT_CFG} --clamp {PREVIEW_CLAMP:g}', quiet=True)
+    f'--out {shlex.quote(str(EVAL_DIR))} --cfg {DEFAULT_CFG} --clamp {PREVIEW_CLAMP:g}', quiet=False)
 for cfg in (1.0, 2.0):
     psh(f'"$PY" -m qwen_avatar.emotion_preview --base {shlex.quote(str(ADAPTER))} --emotion {shlex.quote(str(PACK))} '
         f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} '
-        f'--out {shlex.quote(str(EVAL_DIR))} --cfg {cfg} --clamp {PREVIEW_CLAMP:g}', quiet=True)
+        f'--out {shlex.quote(str(EVAL_DIR))} --cfg {cfg} --clamp {PREVIEW_CLAMP:g}', quiet=False)
 if PREVIEW_OFFSET:
     # additive data-driven peak offset (PersonaPlex emotion_offset_scale): the renderer lever that
     # makes brows / eyes move even when the distilled renderer barely responds to the model motion.
     psh(f'"$PY" -m qwen_avatar.emotion_preview --base {shlex.quote(str(ADAPTER))} --emotion {shlex.quote(str(PACK))} '
         f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} '
         f'--out {shlex.quote(str(EVAL_DIR))} --cfg {DEFAULT_CFG} --offset {PREVIEW_OFFSET:g} --clamp {PREVIEW_CLAMP:g}',
-        quiet=True)
+        quiet=False)
     info(f"An extra grid renders the additive peak offset x{PREVIEW_OFFSET:g} (the offset* file). If its brows / "
          "eyes move clearly while the model-alone grid does not, the emotion motion is fine and the RENDERER is "
          "the bottleneck -> notebook 06 (or run the service with AVATAR_EMOTION_OFFSET).")

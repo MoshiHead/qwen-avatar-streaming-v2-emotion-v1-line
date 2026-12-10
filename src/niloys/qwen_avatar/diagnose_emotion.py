@@ -199,19 +199,24 @@ def main() -> int:
         elif pinned:
             worst_raw = max(r for _t, _m, _r, r in pinned)
             if raw_limit is not None and worst_raw <= raw_limit:
-                peak_norm = max(float(m["max"]) for _t, m, _r, _x in pinned)
-                clamp_now = clamp
-                rec = math.ceil(peak_norm * 1.1) if peak_norm > 0 else 0.0
+                # the UNCLAMPED normalized peak (rms), not the shown/clamped one (ms) -- otherwise the
+                # "cut" is always 0 % and the recommendation is just the current clamp
+                peak_norm = max(float(r["max"]) for _t, _m, r, _x in pinned)
+                clamp_now = float(clamp)
                 cut = (1.0 - clamp_now / peak_norm) * 100.0 if peak_norm > 0 else 0.0
+                rec = max(clamp_now + 1.0, math.ceil(peak_norm * 1.1))
+                per_emo = ", ".join(f"{t.split(' cfg')[0]} {float(r['max']):.1f}"
+                                    for t, _m, r, _x in pinned)
                 print(f"  DIAGNOSIS: {[t for t, _m, _r, _x in pinned]} reach the NORMALIZED motion clamp "
                       f"({clamp_now:g}) while their raw motion (worst {worst_raw:.2f}) is INSIDE the "
                       f"renderer-safe limit ({raw_limit:.1f}).")
-                print(f"  The clamp is therefore CLIPPING the expression for no safety benefit: the peak "
-                      f"motion is {peak_norm:.2f} normalized, so about {cut:.0f}% of it is cut, and the "
-                      f"most expressive emotions look weaker than the data.")
-                print(f"  FIX (no retraining needed): raise the clamp to ~{rec:g} (or disable it with "
-                      f"--clamp 0) when previewing / streaming this pack. The frames stay safe because "
-                      f"the RAW motion is what the renderer sees, and it is in range.")
+                print(f"  The clamp is therefore CLIPPING the expression for no safety benefit. Unclamped "
+                      f"normalized peaks: {per_emo}. Worst {peak_norm:.2f} vs a clamp of {clamp_now:g}, so up "
+                      f"to {cut:.0f}% of the peak is cut -- the most expressive emotions look weaker than "
+                      f"the data.")
+                print(f"  FIX (no retraining needed): raise the clamp to {rec:g} or disable it (--clamp 0) "
+                      f"when previewing / streaming this pack. Frames stay safe because the RAW motion is "
+                      f"what the renderer sees, and it is in range.")
             else:
                 print(f"  DIAGNOSIS: {[t for t, _m, _r, _x in pinned]} reach the motion clamp and their "
                       f"unclamped raw motion ({worst_raw:.2f}) exceeds the renderer-safe limit. "

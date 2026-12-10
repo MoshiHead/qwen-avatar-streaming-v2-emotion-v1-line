@@ -62,6 +62,9 @@ def main() -> int:
     ap.add_argument("--motion_clamp", type=float, default=0.0,
                     help="clamp for the evaluation (0 = each pack's stored motion_clamp)")
     ap.add_argument("--force", action="store_true", help="re-evaluate even packs with corrected metrics")
+    ap.add_argument("--no_save_metrics", action="store_true",
+                    help="do not write the corrected metrics back into packs/stepNNNNNN.pt (by default "
+                         "they are cached there, so the next run is instant instead of re-evaluating)")
     ap.add_argument("--apply_clamp", type=float, default=None,
                     help="write this motion_clamp into the exported pack (0 = off). Use the value "
                          "diagnose_emotion recommends when it reports the clamp is clipping a raw-safe "
@@ -111,6 +114,13 @@ def main() -> int:
                 if key in ev0:
                     ev.setdefault(key, ev0[key])
             src = "re-evaluated"
+            if not a.no_save_metrics:          # cache, so the next run does not re-evaluate this pack
+                try:
+                    ep_cached = dict(ep)
+                    ep_cached["eval"] = ev
+                    atomic_torch_save(ep_cached, p)
+                except Exception as e:          # noqa: BLE001 - caching must never break the run
+                    print(f"[reselect] WARNING: could not cache the metrics in {p.name}: {e}")
         else:
             ev = ev0
             src = "stored"
