@@ -349,14 +349,16 @@ class EmotionMotionStudent(CausalMotionStudent):
     their batch-1 outputs; internally every runtime step runs 2 rows ([null, emotion]) and
     returns  null + cfg * (emotion - null).
 
-    Feedback (QWEN_EMOTION_V2): each row continues from its OWN output (proper classifier-free
-    guidance), NOT from the guided mixture. Feeding the guided motion back into both rows (the old
-    behaviour) contaminates the null row with emotion-displaced contexts it never saw in training,
-    so the null row drifts off the base adapter's stable trajectory and the guidance difference
-    compounds step by step -> the free-running motion explodes and the renderer saturates (flat /
-    disappearing frames). With per-row feedback the null row follows the base adapter's own
-    (stable, scheduled-sampling-trained) trajectory and the emotion row follows its own; only the
-    SHOWN motion is the guided combination, bounded by rt_clamp."""
+    Feedback (QWEN_EMOTION_V3, open-loop): ONLY the null row's output (the frozen base adapter's
+    trajectory) is fed back, into BOTH rows, so the emotion row is a function of (audio, base
+    trajectory) and never of its own earlier outputs -- an emotion error cannot accumulate through
+    the recurrent / residual-head loop (res = last_frame + r), and the fed-back context is exactly
+    the one training uses (EmotionLoss.base_context), so train == runtime. Two older schemes broke
+    this: V1 fed the GUIDED mixture back into both rows, which contaminated the null row with
+    emotion-displaced contexts and compounded the guidance difference step by step until the motion
+    exploded and the renderer saturated (flat / disappearing frames); V2 fed each row its own
+    output, which left the emotion row's residual-head integrator free to diverge. Only the SHOWN
+    motion is the guided combination, bounded by rt_clamp."""
 
     RT_ROWS = 2
 
@@ -449,9 +451,12 @@ class EmotionMotionStudent(CausalMotionStudent):
         # clamp the SHOWN motion to +/- rt_clamp (normalized units) when enabled. Graph-safe:
         # rt_clamp is read as a tensor and both branches of where() are evaluated (no host sync).
         g = torch.where(self.rt_clamp > 0, g.clamp(min=-self.rt_clamp, max=self.rt_clamp), g)
-        # per-row feedback (proper CFG): each row continues from its OWN output, so the null row
-        # stays on the base adapter's stable trajectory. Only the shown motion is guided+clamped.
-        fb = out
+        # OPEN-LOOP emotion (QWEN_EMOTION_V3): only the NULL row's output (the frozen-base
+        # trajectory) is fed back, into BOTH rows. The emotion row is a function of (audio, base
+        # trajectory) and never of its own earlier outputs, so an emotion error cannot accumulate
+        # through the recurrent / residual-head loop (res = last_frame + r). Training builds its
+        # context the same way (EmotionLoss.base_context), so train == runtime.
+        fb = out[:B].repeat(R, 1, 1) if R > 1 else out
         if fixed:
             state["prev_motion"].copy_(fb.detach())
             state["steps"].add_(1)

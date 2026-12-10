@@ -329,23 +329,27 @@ So the proven recipe is **mapped onto the causal student** (`src/niloys/qwen_ava
 | emotion bias in the conditioning sum + hidden embedding in every adaLN block | emotion embedding in the fused input + one vector per transformer block |
 | LoRA r32 α64 on attn / mlp / adaLN / decoder, base frozen | LoRA r32 α64 on attn / mlp / conditioning fusion / heads, base frozen; audio projection frozen (lip sync) |
 | null token + CFG dropout 0.2, separate emotion guidance | same; the null row is trained to equal the **original adapter**, so guidance only amplifies the emotion |
-| clip-level expression loss, audio-swap decorrelation (0.3, ×2), neutral-context start (0.5), 1/√freq | same, plus a scheduled-sampling pass so the runtime (free-running) keeps the expression |
+| clip-level expression loss, audio-swap decorrelation (0.3, ×2), neutral-context start (0.5), 1/√freq | same (swap 0.5); the training context IS the runtime one: the frozen base adapter's own free run (open loop) |
 | WarmupEMA 0.999, AdamW 1e-4 (emotion ×2), cosine, clip 1.0, best by val loss | same |
 | data-driven expression offsets (peak, top 30 %) | same, in this avatar's motion space (optional display offset at runtime) |
 | same-speaker neutral reference | dataset motions are **retargeted** into the avatar's motion space with each speaker's neutral statistics |
 | wav2vec audio features | raw audio re-encoded with the **exact runtime Mimi path** (+ the adapter's augmentation variants) |
 | 2×3 test grids | 2×3 grids through the exact runtime path + an "expression probe" metric on neutral audio |
 
-**Voice independence and stability (QWEN_EMOTION_V2).** The dataset's voice is NOT the streaming voice
+**Voice independence and stability (QWEN_EMOTION_V3, open loop).** The dataset's voice is NOT the streaming voice
 (Qwen3-TTS), and the avatar receives only PCM audio — there is no speaker/voice conditioning anywhere in
 the pipeline to reuse. So the dataset voice is kept out of the training target instead (`TARGET = "residual"`,
 the default): the fast, frame-to-frame lip-sync comes from the **frozen base adapter's own output** on the
 same audio, and the emotion label only adds the slow (~1 s) expression displacement (brows, eyes, mouth
-corners), measured against the neutral clips so the dataset-voice bias cancels. Free-running with guidance
-is *trained* (guidance-amplified feedback in the scheduled-sampling pass) and *tested* (the test-voice
-evaluation: stability + lip-sync + expression probe at guidance 1.0/1.5/2.0); the best checkpoint is picked
+corners), measured against the neutral clips so the dataset-voice bias cancels. Stability is
+structural, not tuned: at runtime **only the frozen base adapter's own (null) trajectory is fed back**,
+so the emotion row is open loop and an emotion error can never accumulate through the residual head
+(this is what broke the V1/V2 packs: the emotion row fed on its own output and diverged, e.g.
+happy/surprise pinned at the clamp). Training uses exactly that free-run base trajectory as the motion
+context - the PersonaPlex V4 'neutral-context' fix, but exact. Free-running on the streaming voice is
+*tested* (stability + lip-sync + expression probe at guidance 1.0/1.5/2.0), the best checkpoint is picked
 by that test-voice score, a pack is kept at **every** evaluation (`runs/<run>/packs/`), and a runtime
-motion clamp stored in the pack stops any residual runaway. A pack that fails the stability gate in
+motion clamp stored in the pack is the last safety net. A pack that fails the stability gate in
 Section 9 is not exported.
 
 **Pod:** one NVIDIA GPU ≥ 16 GB free (stop Aiden first if it shares the GPU), `/workspace` volume.
@@ -358,8 +362,8 @@ without one, a single face actor is assumed and the global neutral statistics ar
 **Time:** data preparation ~10-30 min (Mimi features for every clip), training ~30-60 min (12k steps).
 **Output:** `emotion_adapter.pt` (≈ 10 MB). Next: `06_train_emotion_renderer.ipynb`, then notebook 04 with `USE_EMOTION = True`.
 
-**Smoke test first (recommended):** set `SMOKE_TEST = True` in Section 0 and run all cells (~15-20 min: 240 clips,
-200 steps, separate `WORK_DIR_smoke` folder, no upload). When it ends with *SMOKE TEST PASSED*, set it back to
+**Smoke test first (recommended):** set `SMOKE_TEST = True` in Section 0 and run all cells (~30-40 min: 240 clips,
+1500 steps, separate `WORK_DIR_smoke` folder, no upload). When it ends with *SMOKE TEST PASSED*, set it back to
 `False` and run all cells again for the real training.
 
 Run all cells top to bottom; long steps run in the background and can be monitored / resumed.
@@ -367,8 +371,8 @@ Run all cells top to bottom; long steps run in the background and can be monitor
 ("markdown", "## 0 · Configuration"),
 ("code", r'''
 # ============================ USER CONFIGURATION ============================
-# ---- SMOKE TEST: run the WHOLE notebook end to end in ~15-20 min to check pod, dataset and code first.
-#      True  = 240 random clips, 200 training steps, outputs in WORK_DIR + "_smoke" (real results untouched,
+# ---- SMOKE TEST: run the WHOLE notebook end to end in ~30-40 min to check pod, dataset and code first.
+#      True  = 240 random clips, 1500 training steps, outputs in WORK_DIR + "_smoke" (real results untouched,
 #              no upload; the exported pack is only for checking, not for streaming).
 #      Afterwards set False and run all cells again for the real training (the real data is prepared anew).
 SMOKE_TEST = False
@@ -398,16 +402,17 @@ N_AUG      = -1               # audio augmentation variants; -1 = the same as th
 VAL_PCT    = 4.0              # held-out clips (%)
 MAX_CLIPS  = 0                # 0 = all; e.g. 300 for a quick trial run
 
-# ---- training (PersonaPlex EMOTION_V5 defaults + QWEN_EMOTION_V2 stability/voice fixes)
+# ---- training (PersonaPlex EMOTION_V5 defaults + QWEN_EMOTION_V3 open-loop stability/voice fixes)
 STEPS         = 12000
 WARMUP        = 300           # learning-rate warmup steps
 BATCH         = 48            # crops per GPU per step
 CROP          = 48            # steps per crop (x 80 ms = 3.8 s)
 LORA_RANK     = 32
 LORA_ALPHA    = 64
-FREEZE_RES_HEAD = True        # exclude head_res from LoRA: the residual head (last + r) ACCUMULATES any
-                              # emotion component over a free-running rollout (the happy/surprise divergence).
-                              # Frozen, emotion goes through the non-accumulating absolute head. False = old behaviour.
+FREEZE_RES_HEAD = False       # exclude head_res from LoRA. NOT needed with the open-loop design (V3):
+                              # the emotion row is never fed back, so the residual head cannot accumulate
+                              # emotion error; keeping it trainable adds expressive capacity.
+                              # True = extra safety switch if a pack still diverges.
 LR            = 1e-4          # LoRA
 LR_EMOTION    = 2e-4          # emotion conditioner (x2, as PersonaPlex)
 CFG_DROP      = 0.2           # null-emotion dropout (classifier-free guidance)
@@ -422,8 +427,6 @@ P_NEUTRAL_CTX = 0.5           # emotional samples start from a neutral motion co
 W_PRESERVE    = 1.0           # null row == original adapter
 BALANCE_POWER = 0.5           # 1/sqrt(freq) class re-weighting
 DEFAULT_CFG   = 1.5           # emotion guidance stored in the pack (runtime default)
-SS_CFG_P      = 0.5           # scheduled-sampling rows fed guidance-amplified own outputs
-SS_CFG_MAX    = 2.5           # their max guidance (free-running with guidance is trained, not just tested)
 MOTION_CLAMP  = 8.0           # runtime clamp on normalized motion stored in the pack (0 = off)
 SELECT_BY     = "stable_score"  # best checkpoint: test-voice probe gated by stability + lip-sync
                               # ("probe_cos" = ungated, "val_loss" = the old behaviour)
@@ -440,8 +443,8 @@ UPLOAD_REPO   = ""            # e.g. "your-name/qwen-emotion-adapter-v1"; "" = n
 # ============================================================================
 if SMOKE_TEST:
     WORK_DIR = WORK_DIR.rstrip("/") + "_smoke"
-    MAX_CLIPS, STEPS, WARMUP, BATCH = 240, 200, 20, 16
-    EVAL_EVERY, GRID_EVERY = 100, 0
+    MAX_CLIPS, STEPS, WARMUP, BATCH = 240, 1500, 100, 16
+    EVAL_EVERY, GRID_EVERY = 250, 0
     UPLOAD_REPO = ""
     print(f"SMOKE TEST: {MAX_CLIPS} clips, {STEPS} steps, batch {BATCH}, outputs in {WORK_DIR} (no upload).")
 print("Configuration loaded. Next: run the helper cell.")
@@ -541,8 +544,8 @@ args = (f"--data {shlex.quote(str(DATA))} --base {shlex.quote(str(ADAPTER))} --o
         f"--lr {LR} --lr_emotion {LR_EMOTION} --cfg_drop {CFG_DROP} --target {TARGET} --slow_win {SLOW_WIN} "
         f"--p_swap {P_SWAP} --w_swap {W_SWAP} "
         f"--w_expr {W_EXPR} --p_neutral_ctx {P_NEUTRAL_CTX} --w_preserve {W_PRESERVE} "
-        f"--balance_power {BALANCE_POWER} --default_cfg {DEFAULT_CFG} --ss_cfg_p {SS_CFG_P} "
-        f"--ss_cfg_max {SS_CFG_MAX} --motion_clamp {MOTION_CLAMP} --select_by {SELECT_BY} "
+        f"--balance_power {BALANCE_POWER} --default_cfg {DEFAULT_CFG} "
+        f"--motion_clamp {MOTION_CLAMP} --select_by {SELECT_BY} "
         f"--early_stop {EARLY_STOP} --eval_every {EVAL_EVERY} "
         f"--ckpt_every {EVAL_EVERY} --grid_every {GRID_EVERY} --test_wav {shlex.quote(str(TEST))} "
         f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --device cuda')
@@ -616,7 +619,7 @@ if rc != 0:
           "lip-sync is lost on the test voice. Do NOT stream it. Check the per-evaluation packs in "
           f"{RUN}/packs (an earlier step may pass), or retrain.")
     if SMOKE_TEST:
-        warn(_m + "  -- at 200 smoke steps this is expected; the REAL run enforces this gate.")
+        warn(_m + "  -- at 1500 smoke steps this can still be marginal; the REAL run enforces this gate.")
     else:
         fail(_m)
 rc, out = psh(f'"$PY" -m qwen_avatar.diagnose_emotion --base {shlex.quote(str(ADAPTER))} '

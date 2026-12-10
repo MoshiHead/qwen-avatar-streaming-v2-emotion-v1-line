@@ -14,7 +14,7 @@ The PersonaPlex recipe (train_emotion_lora.ipynb, EMOTION_V5), mapped onto the c
   * audio-swap decorrelation (p=0.3): the audio of a DIFFERENT-emotion clip, the label of this one;
     per-frame losses masked, only the clip-level expression loss (weight 2.0) -> the emotion must
     come from the label, not from the voice (Qwen's TTS voice is not acted)
-  * --target residual (default, QWEN_EMOTION_V2): the dataset voice never enters the target. The
+  * --target residual (default, QWEN_EMOTION_V2+V3): the dataset voice never enters the target. The
     fast (lip-sync) part of the target is the FROZEN base adapter's own output on the same audio;
     the emotion label only adds the slow (~1 s) expression displacement, measured against the
     neutral clips' mean residual (voice bias removed). Audio-swap rows train the data-driven
@@ -22,9 +22,11 @@ The PersonaPlex recipe (train_emotion_lora.ipynb, EMOTION_V5), mapped onto the c
   * neutral-context augmentation (p=0.5): an emotional sample starts from a neutral motion context
     (the runtime start state), so the model has to CREATE the expression from the label instead
     of continuing the expression already present in the teacher-forced context
-  * scheduled sampling pass on the model's own predictions (as the base adapter's training), with
-    guidance-amplified feedback (cfg 1..2.5) on a fraction of rows, so free-running (the runtime,
-    incl. guidance) keeps the expression without drifting
+  * OPEN LOOP (QWEN_EMOTION_V3): at runtime only the frozen base adapter's own (null) trajectory is
+    fed back, so the emotion row is a function of (audio, base trajectory) and an emotion error can
+    never accumulate through the residual head. Training uses that same free-run base trajectory as
+    the motion context (EmotionLoss.base_context) -- train == runtime by construction. (The classic
+    scheduled-sampling pass remains for --target full only.)
   * 1/sqrt(freq) class re-weighting, WarmupEMA 0.999, AdamW (LoRA 1e-4, emotion 2e-4, wd 1e-4),
     warmup + cosine, grad clip 1.0, bf16 autocast
   * evaluation: held-out loss, free-running error, the expression probe on neutral held-out audio,
@@ -168,7 +170,7 @@ def batch_tensors(batch, model, args, device):
 
 # ---------------------------------------------------------------- residual (voice-independent) target
 #
-# --target residual (QWEN_EMOTION_V2): lip sync comes from the FROZEN base adapter, the emotion
+# --target residual (QWEN_EMOTION_V2, open loop since V3): lip sync comes from the FROZEN base adapter, the emotion
 # label only adds the slow expression displacement:
 #
 #     target(x, e) = base(x) + slow(m_e - base(x)) - bias           (full rows)
@@ -199,7 +201,8 @@ def slow_component(x, m, win: int):
 @torch.no_grad()
 def compute_voice_bias(base, clips, args, pad, device, win: int, max_clips: int = 24):
     """bias [64] = mean over neutral clips of slow(motion - base(x)), normalized units, computed
-    teacher-forced on whole clips (same alignment as the batcher: motion j = t - lookahead)."""
+    against the base adapter's FREE RUN on whole clips (the runtime null-row trajectory;
+    same alignment as the batcher: motion j = t - lookahead)."""
     from qwen_avatar.features import stack_context
     k, L = args.context, args.lookahead
     neut = [c for c in clips if c.emotion == 0][:max_clips]
@@ -214,10 +217,8 @@ def compute_voice_bias(base, clips, args, pad, device, win: int, max_clips: int 
         y = torch.from_numpy(c.motion).to(device)                                # [n,2,32]
         j = torch.arange(c.n, device=device) - L
         y_n = ((y[j.clamp(0, c.n - 1)] - mm) / ms).unsqueeze(0)                  # [1,n,2,32]
-        prev = torch.zeros(1, c.n, 64, device=device)
-        prev[0, 1:] = y_n[0, :-1].reshape(c.n - 1, 64)
-        prev = prev * (j - 1 >= 0).float()[None, :, None]
-        b_out = base(x, prev)[0].float()
+        st = base.init_state(1, device, torch.float32)                           # base FREE-RUN =
+        b_out = torch.stack([base.step(x[:, t], st) for t in range(c.n)], 1).float()   # runtime null row
         msk = (j >= 0)
         d = slow_component(y_n - b_out, msk[None], win)[0].reshape(c.n, 64)
         tot += d[msk].sum(0)
@@ -256,7 +257,9 @@ class EmotionLoss(nn.Module):
     """Teacher-forced + scheduled-sampling passes in ONE forward (one DDP graph).
 
     self.residual (None = --target full, the original loss): dict(win, bias[64], off_norm[7,64],
-    ss_cfg_p, ss_cfg_max) on the training device; set by main() before the DDP wrap."""
+    ctx_noise) on the training device; set by main() before the DDP wrap. The residual path is
+    OPEN LOOP (QWEN_EMOTION_V3): the motion context is the frozen base adapter's own free run
+    (base_context), i.e. exactly the null-row trajectory the runtime feeds back."""
 
     def __init__(self, model, base):
         super().__init__()
@@ -264,7 +267,58 @@ class EmotionLoss(nn.Module):
         self._base = [base]                    # frozen original adapter (not a registered module)
         self.residual = None
 
+    @torch.no_grad()
+    def base_context(self, x, noise: float = 0.0):
+        """The motion context of the RUNTIME: free-run the frozen base adapter over the crop (exactly
+        the null-row trajectory the service feeds back). Returns (ctx, traj):
+          ctx  [B,T,64]  step t sees output t-1 (step 0 sees zeros), + optional noise
+          traj [B,T,2,32] the clean free-run output = what 'none' outputs at runtime (the b_out anchor;
+          no extra base forward needed: the parallel teacher-forced pass on this context would
+          reproduce it, windowed RoPE makes parallel == sequential).
+        No dataset motion (= no emotion) ever enters the context, so the model cannot 'continue the
+        expression of the context' and training == runtime."""
+        base = self._base[0]
+        B, T, _ = x.shape
+        st = base.init_state(B, x.device, torch.float32)
+        traj = torch.stack([base.step(x[:, t], st).reshape(B, 64) for t in range(T)], 1).float()
+        ctx = torch.zeros_like(traj)
+        ctx[:, 1:] = traj[:, :-1]
+        if noise > 0:
+            ctx = ctx + noise * torch.randn_like(ctx)
+            ctx[:, :1] = 0.0
+        return ctx, traj.view(B, T, 2, 32)
+
+    def _forward_residual(self, x, y_n, m, ids, data_w, null_w, swap_w, a: dict):
+        """--target residual (open loop):
+             ctx    = base free-run context (runtime context), + small noise
+             b_out  = the clean base free-run trajectory     (what 'none' outputs)
+             target = b_out + slow(y - b_out) - voice_bias     (label rows)
+                      b_out + offset_mean[label]               (audio-swapped rows)
+                      b_out                                    (null rows)
+        """
+        r = self.residual
+        ctx, b_out = self.base_context(x, float(r.get("ctx_noise", 0.0)))
+        out = self.model(x, ctx, ids)[0].float()
+        with torch.no_grad():
+            delta = slow_component(y_n - b_out, m, r["win"]) - r["bias"].view(1, 1, 2, 32)
+            d_swap = r["off_norm"][ids.clamp(0, NULL_IDX)].view(-1, 1, 2, 32)
+            delta = torch.where(swap_w.bool()[:, None, None, None], d_swap, delta)
+            delta = delta * (data_w + swap_w)[:, None, None, None]         # null rows: target = base
+            target = b_out + delta
+        mf = m.float()[..., None, None]
+        pres = ((out - b_out).pow(2) * mf).sum((1, 2, 3)) / (mf.sum((1, 2, 3)).clamp_min(1.0) * 64)
+        Lt = per_sample_losses(out, target, m)
+        frame = Lt["mse"] + a["w_l1"] * Lt["l1"] + a["w_vel"] * Lt["vel"]
+        wrow = data_w + a["w_swap"] * swap_w + a["w_preserve"] * null_w
+        loss = wmean(frame, wrow) + a["w_expr"] * wmean(Lt["expr"], data_w + swap_w)
+        Ly = per_sample_losses(out, y_n, m)                                # logged vs the raw data
+        return loss, {"frame": wmean(frame, data_w), "mse": wmean(Ly["mse"], data_w),
+                      "expr": wmean(Lt["expr"], data_w), "swap_expr": wmean(Lt["expr"], swap_w),
+                      "preserve": wmean(pres, null_w)}
+
     def forward(self, x, noisy, prev_n, pv, y_n, m, ids, data_w, null_w, swap_w, a: dict):
+        if self.residual is not None:
+            return self._forward_residual(x, y_n, m, ids, data_w, null_w, swap_w, a)
         base = self._base[0]
 
         def one_pass(prev):
@@ -273,21 +327,6 @@ class EmotionLoss(nn.Module):
                 b_out = base(x, prev)[0].float()
             mf = m.float()[..., None, None]
             pres = ((out - b_out).pow(2) * mf).sum((1, 2, 3)) / (mf.sum((1, 2, 3)).clamp_min(1.0) * 64)
-            if self.residual is not None:
-                r = self.residual
-                delta = slow_component(y_n - b_out, m, r["win"]) - r["bias"].view(1, 1, 2, 32)
-                d_swap = r["off_norm"][ids.clamp(0, NULL_IDX)].view(-1, 1, 2, 32)
-                delta = torch.where(swap_w.bool()[:, None, None, None], d_swap, delta)
-                delta = delta * (data_w + swap_w)[:, None, None, None]     # null rows: target = base
-                target = b_out + delta
-                Lt = per_sample_losses(out, target, m)
-                frame = Lt["mse"] + a["w_l1"] * Lt["l1"] + a["w_vel"] * Lt["vel"]
-                wrow = data_w + a["w_swap"] * swap_w + a["w_preserve"] * null_w
-                loss = wmean(frame, wrow)
-                Ly = per_sample_losses(out, y_n, m)                        # logs vs the raw data
-                return out, loss, {"frame": wmean(frame, data_w), "mse": wmean(Ly["mse"], data_w),
-                                   "expr": wmean(Ly["expr"], data_w), "swap_expr": wmean(Lt["expr"], swap_w),
-                                   "preserve": wmean(pres, null_w)}, b_out
             L = per_sample_losses(out, y_n, m)
             frame = L["mse"] + a["w_l1"] * L["l1"] + a["w_vel"] * L["vel"]
             loss = wmean(frame, data_w) + a["w_expr"] * wmean(L["expr"], data_w) \
@@ -299,15 +338,6 @@ class EmotionLoss(nn.Module):
         out, loss, logs, b_out = one_pass(noisy)
         if a["ss_w"] > 0:
             own = out.detach().reshape(out.shape[0], out.shape[1], 64)
-            if self.residual is not None and self.residual["ss_cfg_p"] > 0:
-                # guidance feedback: the runtime feeds back null + cfg*(emo - null); practise with
-                # amplified own-output contexts (base as the null reference) at random cfg 1..max
-                r = self.residual
-                B = own.shape[0]
-                pick = torch.rand(B, device=own.device) < r["ss_cfg_p"]
-                cfg = 1.0 + (r["ss_cfg_max"] - 1.0) * torch.rand(B, device=own.device)
-                cfg = torch.where(pick, cfg, torch.ones_like(cfg)).view(B, 1, 1)
-                own = own + (cfg - 1.0) * (own - b_out.detach().reshape(own.shape))
             prev2 = prev_n.clone()
             prev2[:, 1:] = own[:, :-1]
             prev2 = prev2 * pv[..., None]
@@ -558,12 +588,13 @@ def main():
     ap.add_argument("--ctx_noise", type=float, default=0.1, help="noise on the teacher-forced motion context")
     ap.add_argument("--ss_w", type=float, default=0.5, help="scheduled-sampling pass weight")
     ap.add_argument("--target", default="residual", choices=["residual", "full"],
-                    help="residual (QWEN_EMOTION_V2): emotion = slow displacement on top of the "
+                    help="residual (QWEN_EMOTION_V2+V3, open loop): emotion = slow displacement on top of the "
                          "frozen base adapter (voice-independent); full: reproduce the dataset motion")
     ap.add_argument("--slow_win", type=int, default=12, help="expression (slow) window in steps (~1 s)")
     ap.add_argument("--ss_cfg_p", type=float, default=0.5,
-                    help="fraction of scheduled-sampling rows fed guidance-amplified own outputs")
-    ap.add_argument("--ss_cfg_max", type=float, default=2.5, help="max guidance in the ss pass")
+                    help="LEGACY / --target full only; the residual (open-loop) target ignores this")
+    ap.add_argument("--ss_cfg_max", type=float, default=2.5,
+                    help="LEGACY / --target full only; the residual (open-loop) target ignores this")
     ap.add_argument("--motion_clamp", type=float, default=8.0,
                     help="runtime clamp on normalized motion stored in the pack (0 = off)")
     ap.add_argument("--select_by", default="stable_score", choices=["stable_score", "probe_cos", "val_loss"],
@@ -700,11 +731,10 @@ def main():
         off_norm = (om / base.motion_std.cpu()).to(device)                 # [7,32] normalized
         off_norm = torch.cat([off_norm, off_norm], dim=-1)                 # [7,64] (2 frames/step)
         loss_mod.residual = {"win": int(args.slow_win), "bias": voice_bias,
-                             "off_norm": off_norm, "ss_cfg_p": float(args.ss_cfg_p),
-                             "ss_cfg_max": float(args.ss_cfg_max)}
+                             "off_norm": off_norm, "ctx_noise": float(args.ctx_noise)}
         log(f"target=residual: slow_win={args.slow_win} voice-bias |bias|={float(voice_bias.norm()):.3f} "
-            f"(neutral slow residual of the dataset vs the base adapter); ss guidance p={args.ss_cfg_p} "
-            f"cfg<= {args.ss_cfg_max}")
+            f"(neutral slow residual of the dataset vs the BASE FREE-RUN); open-loop: the emotion row "
+            f"is trained on the base adapter's own free-run context (== runtime)")
 
     use_amp = args.amp != "none" and device.type == "cuda"
     amp_dtype = torch.bfloat16 if args.amp == "bf16" else torch.float16

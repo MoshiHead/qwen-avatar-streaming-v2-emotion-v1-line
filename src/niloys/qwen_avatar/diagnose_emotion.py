@@ -1,4 +1,4 @@
-"""Diagnose the emotion pipeline stage by stage (QWEN_EMOTION_V2), no training.
+"""Diagnose the emotion pipeline stage by stage (QWEN_EMOTION_V2/V3), no training.
 
     python -m qwen_avatar.diagnose_emotion --base weights/adapter/final.pt \
         --emotion runs/emotion_v1/emotion_adapter.pt --renderer weights/renderer_narrow.pt \

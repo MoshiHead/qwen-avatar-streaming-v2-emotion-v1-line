@@ -133,8 +133,10 @@ def main():
     randomize_emotion(em)
     ids = torch.tensor([3], device=dev)
     out_s = run_steps(em, X, ids=ids, cfg=1.0)                                # [1,T,2,32] (cfg 1 = emo row)
+    # open loop (V3): the context of EVERY row is the NULL row's own trajectory
+    nul_traj = run_steps(em, X, ids=torch.tensor([NULL_IDX], device=dev), cfg=1.0)
     prev = torch.zeros(1, T, 64, device=dev)
-    prev[:, 1:] = out_s.reshape(1, T, 64)[:, :-1]
+    prev[:, 1:] = nul_traj.reshape(1, T, 64)[:, :-1]
     with torch.no_grad():
         out_f = em(X, prev, ids)[0]
     d = (out_f - out_s).abs().max().item()
@@ -142,6 +144,14 @@ def main():
     with torch.no_grad():
         dn = (em(X, prev, torch.tensor([NULL_IDX], device=dev))[0] - out_f).abs().max().item()
     check("2b labels change the output after training", dn > 1e-4, f"|null-angry|={dn:.2e}")
+
+    # 2c open loop: the fed-back context is the null row's trajectory whatever the label / cfg
+    st_f = em.init_state(1, dev)
+    for t_ in range(T):
+        em.step_ids(X[:, t_], st_f, torch.tensor([3], device=dev), cfg=2.0)
+    d = (st_f["prev_motion"][0, 0] - nul_traj[0, -1].reshape(64)).abs().max().item()
+    check("2c open loop: fed-back context == null trajectory (emotion never feeds back)", d < tol * 5,
+          f"max|d|={d:.2e}")
 
     # 3 step_fixed == step with guidance
     em.set_runtime(emotion="angry", cfg_scale=1.7, strength=1.2)
@@ -328,7 +338,7 @@ def main():
             check("9c expression size within 4x the data offsets", ratio < 4.0, f"max ratio={ratio:.2f}")
         # 9d TRUE stability: free-run WITHOUT the clamp. The clamp is a runtime safety net, not a
         # crutch -- a pack that only stays in range because of it is exaggerated / pinned and must
-        # not be exported. (Per-row feedback in QWEN_EMOTION_V2 is what makes this pass.)
+        # not be exported. (The open-loop design in QWEN_EMOTION_V3 is what makes this pass.)
         tm.set_runtime(clamp=0.0)
         worst_raw = 0.0
         with torch.no_grad():
@@ -390,14 +400,14 @@ def main():
         a10 = {"w_l1": 0.5, "w_vel": 2.0, "w_expr": 1.0, "w_swap": 2.0, "w_preserve": 1.0, "ss_w": 0.5}
         for mode, res in (("residual", {"win": 3, "bias": torch.zeros(64, device=dev),
                                         "off_norm": torch.zeros(7, 64, device=dev),
-                                        "ss_cfg_p": 0.5, "ss_cfg_max": 2.0}), ("full", None)):
+                                        "ctx_noise": 0.05}), ("full", None)):
             tm10.zero_grad(set_to_none=True)
             lm10.residual = res
             loss10, logs10 = lm10(x10b, p10b, p10b, pv10, y10b, m10b, ids10, dw10, nw10, sw10, a10)
             loss10.backward()
             bad10 = [n for n, p in tm10.named_parameters()
                      if p.grad is not None and not (".lora_" in n or n.startswith("emotion."))]
-            keys10 = {"frame", "mse", "expr", "swap_expr", "preserve", "ss_frame", "ss_expr"}
+            keys10 = {"frame", "mse", "expr", "swap_expr", "preserve"} |                 ({"ss_frame", "ss_expr"} if res is None else set())
             check(f"10h {mode}: finite loss, grads only in LoRA/emotion",
                   bool(torch.isfinite(loss10)) and not bad10 and keys10 <= set(logs10),
                   f"loss={float(loss10):.3f} bad={bad10[:3]}")
