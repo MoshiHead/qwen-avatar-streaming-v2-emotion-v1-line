@@ -176,9 +176,15 @@ counts flat/black/white rendered frames.)
 `--select_by stable_score` (default) picks the best checkpoint by that probe gated on stability and lip-sync,
 a pack is saved at every evaluation (`runs/<run>/packs/stepNNNNNN.pt`), early stopping ends training when the
 score stops improving, and a motion clamp stored in the pack (`motion_clamp`) bounds the shown
-motion at runtime as the last safety net (CUDA-graph safe; `none` is still exactly the original adapter). `qwen_avatar.diagnose_emotion`
+motion at runtime as the last safety net (CUDA-graph safe; `none` is still exactly the original adapter).
+The clamp bounds **normalized** motion, so it is *not* a stability verdict: when the raw motion is already
+inside the renderer-safe range a tight clamp only clips emotional peaks (the V1 pack's clamp of 8 cut
+happy/surprise/disgust by 30-55 %, which made the faces look weak). Section 9 therefore previews with
+`PREVIEW_CLAMP = 0` and the notebook default is `MOTION_CLAMP = 16`; an existing pack can be loosened without
+retraining via `--clamp` / `--no-clamp` on `emotion_preview` and `diagnose_emotion`, `--emotion_clamp` on the
+service, or `reselect_emotion --apply --apply_clamp N` to bake a new value into the exported pack. `qwen_avatar.diagnose_emotion`
 traces adapter → guidance → renderer on the test voice (exit 2 = unstable pack; notebook 05 Section 9 refuses
-to export it). `qwen_avatar.reselect_emotion` re-scores every per-evaluation pack with the current
+to export it) and, when the clamp clips a raw-safe run, prints the recommended clamp. `qwen_avatar.reselect_emotion` re-scores every per-evaluation pack with the current
 metrics and applies the winner — use it to fix the selection of a run trained before a metrics
 change without retraining. Old behaviour: `--target full --select_by val_loss`.
 

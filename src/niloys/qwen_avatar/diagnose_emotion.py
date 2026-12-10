@@ -80,6 +80,9 @@ def main() -> int:
     ap.add_argument("--mimi", required=True)
     ap.add_argument("--wav", required=True)
     ap.add_argument("--cfg", default="", help="comma list (default: 1.0, pack default, 2.0)")
+    ap.add_argument("--clamp", type=float, default=None,
+                    help="override the pack's normalized motion clamp (0 = off)")
+    ap.add_argument("--no-clamp", action="store_true", help="shorthand for --clamp 0")
     ap.add_argument("--seconds", type=float, default=12.0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
@@ -129,7 +132,8 @@ def main() -> int:
         if pinned and raw_unc_max > (raw_limit if raw_limit is not None else float("inf")):
             suffix = "  CLAMP-REACHED, unclamped RAW motion exceeds the renderer-safe limit"
         elif pinned:
-            suffix = "  CLAMP-REACHED (normalized); raw motion is within the safe limit"
+            suffix = ("  CLAMP-REACHED (normalized) -- the clamp CLIPS the expression; raw motion is "
+                      "inside the renderer-safe limit")
         print(f"[diagnose] {tag:22s} max|m|={ms['max']:8.2f} first>6 step={ms['first_over']:5d} "
               f"tail|m|={ms['tail_mean']:7.2f} unclamped|m|={rms['max']:8.2f} warm-up={warm:6.2f} "
               f"raw|max|={raw_max:7.2f} raw-unclamped={raw_unc_max:7.2f} "
@@ -153,16 +157,20 @@ def main() -> int:
     emo_ok, ran, raw_limit = True, False, None
     if a.emotion:
         ran = True
-        model, _c, _bp, ep = load_emotion_student(a.base, a.emotion, dev)
+        clamp_override = 0.0 if a.no_clamp else a.clamp
+        model, _c, _bp, ep = load_emotion_student(a.base, a.emotion, dev, motion_clamp=clamp_override)
         emo_denorm = lambda m: model.denorm_motion(m * gain)
         dflt = float((ep.get("defaults") or {}).get("cfg_scale", 1.5))
         cfgs = sorted({float(v) for v in a.cfg.split(",") if v.strip()} or {1.0, dflt, 2.0})
-        clamp = float(ep.get("motion_clamp") or 0.0)
+        stored_clamp = float(ep.get("motion_clamp") or 0.0)
+        clamp = stored_clamp if clamp_override is None else max(0.0, float(clamp_override))
         offs = torch.as_tensor((ep.get("offsets") or {}).get("peak") or torch.zeros(7, 32).tolist()).float()
         off_max = max([float(offs[e].norm()) for e in range(1, 6) if float(offs[e].norm()) > 1e-6] or [0.0])
         raw_margin = 2.0 * off_max if off_max > 1e-6 else 6.0
         raw_limit = base_raw_max + raw_margin
-        print(f"[diagnose] emotion pack step {ep.get('step')}, motion_clamp={clamp:g}, cfgs {cfgs} "
+        clamp_txt = f"{clamp:g}" + (f" (override of the pack's {stored_clamp:g})"
+                                   if clamp != stored_clamp else "")
+        print(f"[diagnose] emotion pack step {ep.get('step')}, motion_clamp={clamp_txt}, cfgs {cfgs} "
               f"(first {L} warm-up outputs per run are discarded, as the runtime does; "
               f"raw-safe limit {raw_limit:.1f} = base {base_raw_max:.1f} + {raw_margin:.1f})")
         for cfg in cfgs:
@@ -183,22 +191,31 @@ def main() -> int:
               "is the base adapter / renderer / audio, NOT the emotion pack.")
     if ran:
         unstable = [t for t, ms, rms, fs, ok, pin, r0, r1 in rows[1:] if not ok]
-        pinned = [(t, r1) for t, ms, rms, fs, ok, pin, r0, r1 in rows[1:] if pin]
+        pinned = [(t, ms, rms, r1) for t, ms, rms, fs, ok, pin, r0, r1 in rows[1:] if pin]
         flat = [t for t, ms, rms, fs, ok, pin, r0, r1 in rows[1:] if fs["flat"] > fs["n"] // 2]
         if unstable:
             print(f"  DIAGNOSIS: the emotion adapter's RAW motion leaves the renderer-safe range or "
                   f"renders flat frames for {unstable}. Do NOT stream this pack; retrain.")
         elif pinned:
-            worst_raw = max(r for _t, r in pinned)
+            worst_raw = max(r for _t, _m, _r, r in pinned)
             if raw_limit is not None and worst_raw <= raw_limit:
-                print(f"  DIAGNOSIS: {[t for t, _r in pinned]} reach the NORMALIZED motion clamp, but "
-                      f"their raw motion (worst {worst_raw:.2f}) is within the renderer-safe limit "
-                      f"{raw_limit:.1f}. Expressions may be clipped; consider a lower guidance. "
-                      f"The pack is streamable.")
+                peak_norm = max(float(m["max"]) for _t, m, _r, _x in pinned)
+                clamp_now = clamp
+                rec = math.ceil(peak_norm * 1.1) if peak_norm > 0 else 0.0
+                cut = (1.0 - clamp_now / peak_norm) * 100.0 if peak_norm > 0 else 0.0
+                print(f"  DIAGNOSIS: {[t for t, _m, _r, _x in pinned]} reach the NORMALIZED motion clamp "
+                      f"({clamp_now:g}) while their raw motion (worst {worst_raw:.2f}) is INSIDE the "
+                      f"renderer-safe limit ({raw_limit:.1f}).")
+                print(f"  The clamp is therefore CLIPPING the expression for no safety benefit: the peak "
+                      f"motion is {peak_norm:.2f} normalized, so about {cut:.0f}% of it is cut, and the "
+                      f"most expressive emotions look weaker than the data.")
+                print(f"  FIX (no retraining needed): raise the clamp to ~{rec:g} (or disable it with "
+                      f"--clamp 0) when previewing / streaming this pack. The frames stay safe because "
+                      f"the RAW motion is what the renderer sees, and it is in range.")
             else:
-                print(f"  DIAGNOSIS: {[t for t, _r in pinned]} reach the motion clamp and their "
+                print(f"  DIAGNOSIS: {[t for t, _m, _r, _x in pinned]} reach the motion clamp and their "
                       f"unclamped raw motion ({worst_raw:.2f}) exceeds the renderer-safe limit. "
-                      f"Do NOT stream as-is.")
+                      f"Do NOT stream as-is; retrain or lower the guidance.")
         elif flat:
             print(f"  DIAGNOSIS: motion is in range but {flat} render flat frames -- the renderer "
                   f"cannot draw this motion (re-distil it with notebook 06).")

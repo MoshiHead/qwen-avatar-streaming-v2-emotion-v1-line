@@ -103,7 +103,8 @@ class AvatarService:
                                        emotion=getattr(args, "emotion", None) or None,
                                        emotion_cfg=getattr(args, "emotion_cfg", None),
                                        emotion_strength=getattr(args, "emotion_strength", None),
-                                       emotion_offset=getattr(args, "emotion_offset", None))
+                                       emotion_offset=getattr(args, "emotion_offset", None),
+                                       emotion_clamp=getattr(args, "emotion_clamp", None))
         self.eng = engine
         self.L = int(engine.L)
         self.fifo = TL.SegmentFifo(args.max_queue_s)
@@ -248,7 +249,7 @@ class AvatarService:
                         "(start with --emotion_predictor / AVATAR_EMOTION_PREDICTOR)"}
             on = auto if isinstance(auto, bool) else str(auto).strip().lower() in ("1", "true", "on", "yes")
             self.auto.set_enabled(on)
-            if not any(data.get(k) not in (None, "") for k in ("emotion", "cfg", "strength", "offset")):
+            if not any(data.get(k) not in (None, "") for k in ("emotion", "cfg", "strength", "offset", "clamp")):
                 return {**(self.emotion_info() or {}), "auto": self.auto.info()}
         elif self.auto is not None and data.get("emotion") not in (None, ""):
             self.auto.pause("manual emotion (POST /emotion {\"auto\": true} resumes)")
@@ -259,7 +260,8 @@ class AvatarService:
                 v = data.get(k)
                 return None if v is None or v == "" else float(v)
             st = self.eng.set_emotion(data.get("emotion"), cfg=num("cfg"), strength=num("strength"),
-                                      offset=num("offset"), blend=bool(data.get("blend", True)))
+                                      offset=num("offset"), clamp=num("clamp"),
+                                      blend=bool(data.get("blend", True)))
         except (ValueError, TypeError, RuntimeError) as e:
             return {"error": str(e)}
         # applied by the producer thread before its next step (the only thread that runs the model)
@@ -576,6 +578,9 @@ def main():
     ap.add_argument("--emotion_strength", type=float, default=None, help="emotion embedding strength (1 = trained)")
     ap.add_argument("--emotion_offset", type=float, default=None,
                     help="additive data-driven expression offset (0 = off, PersonaPlex emotion_offset_scale)")
+    ap.add_argument("--emotion_clamp", type=float, default=None,
+                    help="override the pack's normalized motion clamp (0 = off). Raise it when "
+                         "diagnose_emotion reports the clamp is clipping a raw-safe pack")
     ap.add_argument("--emotion_predictor", default="",
                     help="emotion predictor pack (notebooks/08: emotion_predictor.pt) -> automatic "
                          "emotion from Aiden's reply text; needs --emotion_pack")

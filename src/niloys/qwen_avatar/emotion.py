@@ -554,9 +554,15 @@ def load_emotion_pack(path) -> dict:
 
 
 def load_emotion_student(base_path, emotion_path, device="cpu", merge: bool = True,
-                         check_base: bool = True, verbose: bool = True):
+                         check_base: bool = True, verbose: bool = True,
+                         motion_clamp: float | None = None):
     """Runtime / evaluation loader: base adapter -> EmotionMotionStudent -> LoRA -> trained
-    emotion weights -> (merged) -> device, eval, frozen. Returns (model, cfg, base_pack, epack)."""
+    emotion weights -> (merged) -> device, eval, frozen. Returns (model, cfg, base_pack, epack).
+
+    `motion_clamp` overrides the pack's stored clamp (None = use the pack's value, 0 = off).
+    The clamp bounds the NORMALIZED motion handed to the renderer; when the raw motion is
+    already inside the renderer-safe range (test_emotion 9a / diagnose_emotion) it only clips
+    emotional peaks, so callers may raise or disable it for a preview / experiment."""
     base_pack = load_base_pack(base_path)
     epack = load_emotion_pack(emotion_path)
     want = (epack.get("base") or {}).get("sha256")
@@ -579,13 +585,20 @@ def load_emotion_student(base_path, emotion_path, device="cpu", merge: bool = Tr
     for p in model.parameters():
         p.requires_grad_(False)
     d = epack.get("defaults") or {}
+    stored_clamp = float(epack.get("motion_clamp") or 0.0)
+    clamp = stored_clamp if motion_clamp is None else max(0.0, float(motion_clamp))
     model.set_runtime(emotion=d.get("emotion", "none"), cfg_scale=d.get("cfg_scale", 1.0),
                       strength=d.get("strength", 1.0),
-                      clamp=float(epack.get("motion_clamp") or 0.0))
+                      clamp=clamp)
     if verbose:
+        clamp_txt = ""
+        if stored_clamp or clamp:
+            clamp_txt = f" | motion_clamp {clamp:g}"
+            if motion_clamp is not None and clamp != stored_clamp:
+                clamp_txt += f" (override of the pack's {stored_clamp:g})"
         print(f"[emotion] adapter {Path(emotion_path).name}: step {epack.get('step')} | LoRA r={lo['rank']} "
               f"a={lo['alpha']} ({'merged ' + str(n) + ' layers' if merge else 'unmerged'}) | defaults {d}"
-              + (f" | motion_clamp {float(epack.get('motion_clamp') or 0.0):g}" if epack.get("motion_clamp") else ""),
+              + clamp_txt,
               flush=True)
     return model, model.cfg, base_pack, epack
 

@@ -139,6 +139,10 @@ def motion_sanity(model, raw: torch.Tensor, labels, clamp: float = 0.0):
     """Runaway detector for the grids: per-panel max |normalized motion| (informational) and max
     RAW motion (what the renderer receives). A panel is marked UNSTABLE only if the raw motion is
     non-finite or beyond RAW_SANITY_MAX; the real stability gate is test_emotion/diagnose_emotion.
+
+    When a normalized clamp is active it also reports the fraction of motion values sitting AT the
+    clamp: that is the expression the clamp is cutting, and it is only meaningful when the raw
+    motion is inside the renderer-safe range (then the clamp clips peaks for no reason).
     Returns (ok, lines); bad panels are marked UNSTABLE in their label."""
     norm = model.norm_motion(raw.float())
     lines, ok = [], True
@@ -147,8 +151,13 @@ def motion_sanity(model, raw: torch.Tensor, labels, clamp: float = 0.0):
         rmx = float(raw[i].abs().max())
         bad = (not torch.isfinite(raw[i]).all()) or rmx > RAW_SANITY_MAX
         ok = ok and not bad
-        lines.append(f"[emotion-preview] {lb}: max|motion|={nmx:.2f} raw|max|={rmx:.2f}"
-                     + ("  <-- UNSTABLE" if bad else ""))
+        line = f"[emotion-preview] {lb}: max|motion|={nmx:.2f} raw|max|={rmx:.2f}"
+        if clamp > 0:
+            cut = float((norm[i].abs() >= clamp * 0.995).float().mean()) * 100.0
+            line += f" clipped={cut:.1f}%"
+            if cut >= 1.0:
+                line += " (CLIPPED by the normalized clamp -- see --clamp)"
+        lines.append(line + ("  <-- UNSTABLE" if bad else ""))
         if bad:
             labels[i] = lb + " UNSTABLE"
     return ok, lines
@@ -200,11 +209,15 @@ def main():
     ap.add_argument("--strength", type=float, default=1.0)
     ap.add_argument("--offset", type=float, default=0.0, help="additive data-driven expression offset")
     ap.add_argument("--gain", type=float, default=None)
+    ap.add_argument("--clamp", type=float, default=None,
+                    help="override the pack's normalized motion clamp (0 = off, e.g. 12 = looser)")
+    ap.add_argument("--no-clamp", action="store_true", help="shorthand for --clamp 0")
     ap.add_argument("--seconds", type=float, default=12.0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     dev = torch.device(a.device)
-    model, _cfg, base_pack, epack = load_emotion_student(a.base, a.emotion, dev)
+    clamp = 0.0 if a.no_clamp else a.clamp
+    model, _cfg, base_pack, epack = load_emotion_student(a.base, a.emotion, dev, motion_clamp=clamp)
     cfg = float(a.cfg if a.cfg is not None else (epack.get("defaults") or {}).get("cfg_scale", 1.5))
     D, _ = load_renderer(a.renderer, dev)
     mimi = load_mimi_encoder(a.mimi, dev)
@@ -213,7 +226,10 @@ def main():
         out = Path(a.out)
         if len(a.wav) > 1 or out.suffix == "":
             out.mkdir(parents=True, exist_ok=True)
-            out = out / f"{Path(w).stem}_emotions_cfg{cfg:g}.mp4"
+            tag = f"{Path(w).stem}_emotions_cfg{cfg:g}"
+            if clamp is not None:
+                tag += f"_clamp{float(clamp):g}"
+            out = out / f"{tag}.mp4"
         p = make_grid_video(model, base_pack, D, mimi, w, out, emos, cfg, a.strength, a.offset, a.gain,
                             a.seconds, device=dev)
         print(f"[emotion-preview] {w} -> {p}", flush=True)

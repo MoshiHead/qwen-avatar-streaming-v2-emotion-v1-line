@@ -48,7 +48,7 @@ class AudioMotionEngine:
                  motion_gain: float | None = None, blend_frames: int = 6, warmup: bool = True,
                  emotion_pack: str | None = None, emotion: str | None = None,
                  emotion_cfg: float | None = None, emotion_strength: float | None = None,
-                 emotion_offset: float | None = None):
+                 emotion_offset: float | None = None, emotion_clamp: float | None = None):
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
             # "cuda" -> "cuda:N": torch.cuda.set_device() (used by the service's producer
@@ -71,12 +71,15 @@ class AudioMotionEngine:
         if emotion_pack:
             from qwen_avatar import emotion as EMO
             self._EMO = EMO
-            model, cfg, _bp, epack = EMO.load_emotion_student(student_ckpt, emotion_pack, self.device)
+            model, cfg, _bp, epack = EMO.load_emotion_student(student_ckpt, emotion_pack, self.device,
+                                                             motion_clamp=emotion_clamp)
             self.emotion_pack = str(emotion_pack)
             d = epack.get("defaults") or {}
+            stored_clamp = float(epack.get("motion_clamp") or 0.0)
             self.emo = {"emotion": EMO.emotion_name(EMO.emotion_index(d.get("emotion", "none"))),
                         "cfg": float(d.get("cfg_scale", 1.5)), "strength": float(d.get("strength", 1.0)),
-                        "offset": float(d.get("offset", 0.0))}
+                        "offset": float(d.get("offset", 0.0)),
+                        "clamp": stored_clamp if emotion_clamp is None else max(0.0, float(emotion_clamp))}
             self.emo_offsets = EMO.offset_table(model).to(self.device)            # [7,32] raw avatar units
             self.emo_eval = {k: v for k, v in (epack.get("eval") or {}).items() if not isinstance(v, dict)}
             self.emo_step = epack.get("step")
@@ -144,9 +147,12 @@ class AudioMotionEngine:
 
     # ------------------------------------------------------------ emotion (optional)
     def set_emotion(self, emotion=None, cfg: float | None = None, strength: float | None = None,
-                    offset: float | None = None, blend: bool = True) -> dict:
+                    offset: float | None = None, clamp: float | None = None,
+                    blend: bool = True) -> dict:
         """Thread-safe request; applied by the thread that runs step() before its next step.
-        emotion: neutral|happy|sad|angry|surprise|disgust|none (none = the original adapter)."""
+        emotion: neutral|happy|sad|angry|surprise|disgust|none (none = the original adapter).
+        clamp: normalized motion clamp override (0 = off) -- raise it when the pack's clamp is
+        cutting the expression although the raw motion is inside the renderer-safe range."""
         if not self.emotion_pack:
             raise RuntimeError("no emotion adapter loaded (start the service with --emotion_pack)")
         req = {}
@@ -158,6 +164,8 @@ class AudioMotionEngine:
             req["strength"] = float(min(max(float(strength), 0.0), 3.0))
         if offset is not None:
             req["offset"] = float(min(max(float(offset), -1.0), 2.0))
+        if clamp is not None:
+            req["clamp"] = float(min(max(float(clamp), 0.0), 64.0))
         req["blend"] = bool(blend)
         with self._emo_lock:
             cur = dict(self._emo_pending or {})
@@ -172,11 +180,11 @@ class AudioMotionEngine:
         if not req:
             return
         changed = any(k in req and req[k] != self.emo.get(k) for k in ("emotion", "cfg", "strength"))
-        for k in ("emotion", "cfg", "strength", "offset"):
+        for k in ("emotion", "cfg", "strength", "offset", "clamp"):
             if k in req:
                 self.emo[k] = req[k]
         self.model.set_runtime(emotion=self.emo["emotion"], cfg_scale=self.emo["cfg"],
-                               strength=self.emo["strength"])
+                               strength=self.emo["strength"], clamp=self.emo.get("clamp"))
         if changed and req.get("blend"):
             self.force_blend()
         print(f"[qwen_avatar] emotion -> {self.emotion_info()}", flush=True)
@@ -195,7 +203,8 @@ class AudioMotionEngine:
         if not self.emotion_pack:
             return None
         return {"emotion": self.emo["emotion"], "cfg": self.emo["cfg"], "strength": self.emo["strength"],
-                "offset": self.emo["offset"], "pack": Path(self.emotion_pack).name, "step": self.emo_step,
+                "offset": self.emo["offset"], "clamp": self.emo.get("clamp"),
+                "pack": Path(self.emotion_pack).name, "step": self.emo_step,
                 "pending": self._emo_pending is not None,
                 "emotions": ["none", "neutral", "happy", "sad", "angry", "surprise", "disgust"]}
 

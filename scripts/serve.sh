@@ -11,6 +11,9 @@
 #   AVATAR_EMOTION_PACK=/path/emotion_adapter.pt  emotion LoRA adapter for $ADAPTER
 #   AVATAR_EMOTION=happy                        start emotion (none|neutral|happy|sad|angry|surprise|disgust)
 #   AVATAR_EMOTION_CFG=1.5  AVATAR_EMOTION_STRENGTH=1.0  AVATAR_EMOTION_OFFSET=0.0
+#   AVATAR_EMOTION_CLAMP=                       normalized motion clamp override (0 = off);
+#                                               raise it if diagnose_emotion says the pack's clamp
+#                                               is clipping a raw-safe pack
 # Live change: curl -X POST localhost:8999/emotion -H 'Content-Type: application/json' -d '{"emotion":"sad"}'
 #
 # Automatic emotion from Aiden's reply text (optional; notebooks/07 + 08; needs AVATAR_EMOTION_PACK):
@@ -35,6 +38,7 @@ if [ -n "${AVATAR_EMOTION_PACK:-}" ]; then
   [ -n "${AVATAR_EMOTION_CFG:-}" ] && EMO_ARGS+=(--emotion_cfg "$AVATAR_EMOTION_CFG")
   [ -n "${AVATAR_EMOTION_STRENGTH:-}" ] && EMO_ARGS+=(--emotion_strength "$AVATAR_EMOTION_STRENGTH")
   [ -n "${AVATAR_EMOTION_OFFSET:-}" ] && EMO_ARGS+=(--emotion_offset "$AVATAR_EMOTION_OFFSET")
+  [ -n "${AVATAR_EMOTION_CLAMP:-}" ] && EMO_ARGS+=(--emotion_clamp "$AVATAR_EMOTION_CLAMP")
   if [ -n "${AVATAR_EMOTION_PREDICTOR:-}" ]; then
     [ -s "$AVATAR_EMOTION_PREDICTOR" ] || { echo "no emotion predictor at $AVATAR_EMOTION_PREDICTOR"; exit 1; }
     EMO_ARGS+=(--emotion_predictor "$AVATAR_EMOTION_PREDICTOR" --emotion_auto "${AVATAR_EMOTION_AUTO:-1}")

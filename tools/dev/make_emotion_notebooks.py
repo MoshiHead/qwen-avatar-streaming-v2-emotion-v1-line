@@ -427,7 +427,19 @@ P_NEUTRAL_CTX = 0.5           # emotional samples start from a neutral motion co
 W_PRESERVE    = 1.0           # null row == original adapter
 BALANCE_POWER = 0.5           # 1/sqrt(freq) class re-weighting
 DEFAULT_CFG   = 1.5           # emotion guidance stored in the pack (runtime default)
-MOTION_CLAMP  = 8.0           # runtime clamp on normalized motion stored in the pack (0 = off)
+# Runtime safety clamp on NORMALIZED motion stored in the pack (0 = off). The original 8.0
+# clipped the emotional peaks of an already renderer-safe pack (diagnose: raw motion was inside
+# the safe limit while the normalized peak reached ~17 at cfg 2), which made happy / surprise /
+# disgust look weak. 16 keeps a genuine runaway bounded but no longer cuts the trained expression;
+# test_emotion 9a/9d gate on RAW motion, so this number never decides whether a pack is stable.
+MOTION_CLAMP  = 16.0
+PREVIEW_CLAMP = 0.0           # clamp used by the Section 9 preview grids (0 = off: show the
+                              # expression the model actually produces; the pack's clamp is what
+                              # the service applies, and diagnose reports whether it clips)
+PREVIEW_OFFSET = 1.0          # also render one grid with this additive data-driven peak offset
+                              # (PersonaPlex emotion_offset_scale; 0 = skip). Compare it with the
+                              # model-alone grid: if the offset makes the brows/eyes move but the
+                              # model alone does not, the bottleneck is the RENDERER (notebook 06).
 SELECT_BY     = "stable_score"  # best checkpoint: test-voice probe gated by stability + lip-sync
                               # ("probe_cos" = ungated, "val_loss" = the old behaviour)
 RESELECT_PACKS = True         # after training: re-score every packs/stepNNNNNN.pt with the CURRENT
@@ -654,14 +666,26 @@ if not _gate_ok:
         fail("Stability gate FAILED (runtime test and/or diagnose above): this pack must not be exported.")
 else:
     ok("Stability gate passed: raw motion within the renderer-safe range, lip-sync preserved.")
+    info("Runtime clamp: the service applies the pack's motion clamp. If diagnose reports the clamp is "
+         "CLIPPING the expression, run it with --emotion_clamp <recommended value> (0 = off).")
 EVAL_DIR = RUN / "final_grids"
 psh(f'"$PY" -m qwen_avatar.emotion_preview --base {shlex.quote(str(ADAPTER))} --emotion {shlex.quote(str(PACK))} '
     f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} '
-    f'--out {shlex.quote(str(EVAL_DIR))} --cfg {DEFAULT_CFG}', quiet=True)
+    f'--out {shlex.quote(str(EVAL_DIR))} --cfg {DEFAULT_CFG} --clamp {PREVIEW_CLAMP:g}', quiet=True)
 for cfg in (1.0, 2.0):
     psh(f'"$PY" -m qwen_avatar.emotion_preview --base {shlex.quote(str(ADAPTER))} --emotion {shlex.quote(str(PACK))} '
         f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} '
-        f'--out {shlex.quote(str(EVAL_DIR))} --cfg {cfg}', quiet=True)
+        f'--out {shlex.quote(str(EVAL_DIR))} --cfg {cfg} --clamp {PREVIEW_CLAMP:g}', quiet=True)
+if PREVIEW_OFFSET:
+    # additive data-driven peak offset (PersonaPlex emotion_offset_scale): the renderer lever that
+    # makes brows / eyes move even when the distilled renderer barely responds to the model motion.
+    psh(f'"$PY" -m qwen_avatar.emotion_preview --base {shlex.quote(str(ADAPTER))} --emotion {shlex.quote(str(PACK))} '
+        f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} '
+        f'--out {shlex.quote(str(EVAL_DIR))} --cfg {DEFAULT_CFG} --offset {PREVIEW_OFFSET:g} --clamp {PREVIEW_CLAMP:g}',
+        quiet=True)
+    info(f"An extra grid renders the additive peak offset x{PREVIEW_OFFSET:g} (the offset* file). If its brows / "
+         "eyes move clearly while the model-alone grid does not, the emotion motion is fine and the RENDERER is "
+         "the bottleneck -> notebook 06 (or run the service with AVATAR_EMOTION_OFFSET).")
 info("Renderer: weights/renderer_narrow.pt (the ORIGINAL runtime renderer). Brows / forehead can look weak with it:")
 info("notebook 06 re-distils the renderer over emotional motion.")
 for p in sorted(EVAL_DIR.glob("*.mp4")):
