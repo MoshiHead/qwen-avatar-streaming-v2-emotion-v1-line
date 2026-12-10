@@ -205,9 +205,11 @@ def main():
     ap.add_argument("--wav", required=True, action="append")
     ap.add_argument("--out", default="emotion_grid.mp4", help="file (one wav) or directory")
     ap.add_argument("--emotions", default="neutral,happy,sad,angry,surprise,disgust")
-    ap.add_argument("--cfg", type=float, default=None, help="emotion guidance (default: the pack's)")
+    ap.add_argument("--cfg", default="",
+                    help="emotion guidance; a comma list renders each one (default: the pack's)")
     ap.add_argument("--strength", type=float, default=1.0)
-    ap.add_argument("--offset", type=float, default=0.0, help="additive data-driven expression offset")
+    ap.add_argument("--offset", default="0",
+                    help="additive data-driven expression offset; a comma list renders each one")
     ap.add_argument("--gain", type=float, default=None)
     ap.add_argument("--clamp", type=float, default=None,
                     help="override the pack's normalized motion clamp (0 = off, e.g. 12 = looser)")
@@ -218,23 +220,32 @@ def main():
     dev = torch.device(a.device)
     clamp = 0.0 if a.no_clamp else a.clamp
     model, _cfg, base_pack, epack = load_emotion_student(a.base, a.emotion, dev, motion_clamp=clamp)
-    cfg = float(a.cfg if a.cfg is not None else (epack.get("defaults") or {}).get("cfg_scale", 1.5))
+
+    def _floats(text, default):
+        vals = [float(v) for v in str(text).split(",") if str(v).strip()]
+        return vals or [float(default)]
+
+    cfgs = _floats(a.cfg, (epack.get("defaults") or {}).get("cfg_scale", 1.5))
+    offs = _floats(a.offset, 0.0)
     D, _ = load_renderer(a.renderer, dev)
     mimi = load_mimi_encoder(a.mimi, dev)
     emos = [emotion_index(e) for e in a.emotions.split(",") if e.strip()]
-    for w in a.wav:
-        out = Path(a.out)
-        if len(a.wav) > 1 or out.suffix == "":
-            out.mkdir(parents=True, exist_ok=True)
-            tag = f"{Path(w).stem}_emotions_cfg{cfg:g}"
-            if clamp is not None:
-                tag += f"_clamp{float(clamp):g}"
-            if a.offset:
-                tag += f"_off{a.offset:g}"
-            out = out / f"{tag}.mp4"
-        p = make_grid_video(model, base_pack, D, mimi, w, out, emos, cfg, a.strength, a.offset, a.gain,
-                            a.seconds, device=dev)
-        print(f"[emotion-preview] {w} -> {p}", flush=True)
+    multi = len(a.wav) > 1 or len(cfgs) > 1 or len(offs) > 1
+    for cfg in cfgs:
+        for offset in offs:
+            for w in a.wav:
+                out = Path(a.out)
+                if multi or out.suffix == "":
+                    out.mkdir(parents=True, exist_ok=True)
+                    tag = f"{Path(w).stem}_emotions_cfg{cfg:g}"
+                    if clamp is not None:
+                        tag += f"_clamp{float(clamp):g}"
+                    if offset:
+                        tag += f"_off{offset:g}"
+                    out = out / f"{tag}.mp4"
+                p = make_grid_video(model, base_pack, D, mimi, w, out, emos, cfg, a.strength, offset,
+                                    a.gain, a.seconds, device=dev)
+                print(f"[emotion-preview] {w} -> {p}", flush=True)
 
 
 if __name__ == "__main__":

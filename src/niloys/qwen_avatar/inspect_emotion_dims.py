@@ -137,8 +137,9 @@ def main() -> int:
     base_fr = render_motion(D, raw_base[idx])
     print(f"\n[inspect] renderer response per dimension (probe = {len(idx)} frames, amplitude = the "
           f"label's own delta on that dim)")
-    print(f"[inspect] {'dim':>4} {'amp':>7} {'mean|dpix|':>11} {'p95':>7} {'cy':>6} {'spread':>7}   where")
-    sens = {}
+    print(f"[inspect] {'dim':>4} {'amp':>7} {'mean|dpix|':>11} {'per unit':>9} {'p95':>7} {'cy':>6} "
+          f"{'spread':>7}   where")
+    sens, sensu = {}, {}
     for i in used.tolist():
         delta = float(amp[i]) * (1.0 if float(sum(dr[e][i] for e in dr)) >= 0 else -1.0)
         m = raw_base[idx].clone()
@@ -146,16 +147,29 @@ def main() -> int:
         fr = render_motion(D, m)
         mean, q95, mx, cy, cx, vy = spatial((fr - base_fr).abs().mean(1))
         sens[i] = mean
-        print(f"[inspect] {i:>4} {float(amp[i]):7.2f} {mean:11.3f} {q95:7.1f} {cy:6.2f} {vy:7.2f}   "
-              f"{where(cy, vy)}")
+        sensu[i] = mean / max(float(amp[i]), 1e-6)          # per unit of motion: is this dim "efficient"?
+        print(f"[inspect] {i:>4} {float(amp[i]):7.2f} {mean:11.3f} {sensu[i]:9.2f} {q95:7.1f} {cy:6.2f} "
+              f"{vy:7.2f}   {where(cy, vy)}")
 
-    # ---- 4. the verdict: are the dims the emotion uses the dims the renderer draws?
+    # ---- 4. the verdict: are the dims the emotion uses the dims the renderer draws best?
+    # Ranked PER UNIT: with a near-uniform renderer the absolute ranking is circular (it just picks the
+    # largest amplitudes), so the per-unit ranking is the meaningful one.
     order_use = sorted(used.tolist(), key=lambda i: -float(amp[i]))
-    order_face = sorted(sens, key=lambda i: -sens[i])
+    order_face = sorted(sensu, key=lambda i: -sensu[i])
     top_use, top_face = set(order_use[:a.top]), set(order_face[:a.top])
-    print(f"\n[inspect] the label's {a.top} strongest dims : {sorted(top_use)}")
-    print(f"[inspect] the dims the face responds to     : {sorted(top_face)}")
-    print(f"[inspect] overlap: {len(top_use & top_face)}/{a.top}")
+    spread = max(sensu.values()) / max(min(sensu.values()), 1e-6)
+    print(f"\n[inspect] the label's {a.top} strongest dims          : {sorted(top_use)}")
+    print(f"[inspect] the {a.top} most 'efficient' dims (per unit) : {sorted(top_face)}")
+    print(f"[inspect] overlap: {len(top_use & top_face)}/{a.top}   | per-unit sensitivity spread: "
+          f"{spread:.1f}x ({min(sensu.values()):.2f}..{max(sensu.values()):.2f})")
+    if spread < 3.0:
+        print("[inspect] The renderer is essentially ISOTROPIC: every dim moves the image by about the "
+              "same (small) amount per unit, so the emotion cannot be made 'localized' by choosing "
+              "dims -- only a bigger amplitude or a re-distilled renderer changes how visible it is.")
+        print("[inspect] A narrow renderer distilled on NON-emotional motion was never trained on these "
+              "displacements; mapping them to a faint whole-frame change is what a mean-regressing "
+              "student does. notebook 06 (stage A avatar fine-tune + stage B distil on emotional "
+              "motion) is the fix for that, and the emotion adapter does not need retraining.")
 
     # ---- 5. per-label rendered change, with its spatial signature
     print(f"\n[inspect] rendered change per label vs the original (probe frames, 0-255 units)")

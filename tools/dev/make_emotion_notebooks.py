@@ -440,6 +440,12 @@ PREVIEW_OFFSET = 1.0          # also render one grid with this additive data-dri
                               # (PersonaPlex emotion_offset_scale; 0 = skip). Compare it with the
                               # model-alone grid: if the offset makes the brows/eyes move but the
                               # model alone does not, the bottleneck is the RENDERER (notebook 06).
+# Amplitude sweep (Section 9): comma lists ("1.5,3" / "0,2") render every cfg x offset combination
+# with the clamp OFF into final_grids/amp/. Use it once to see whether the SAME motion becomes a
+# recognisable expression when amplified: if yes, amplitude (cfg / offset) can ship it; if it only
+# becomes a stronger whole-frame shimmer, the renderer is the limit -> notebook 06. "" = skip.
+AMP_SWEEP_CFGS = ""
+AMP_SWEEP_OFFSETS = ""
 SELECT_BY     = "stable_score"  # best checkpoint: test-voice probe gated by stability + lip-sync
                               # ("probe_cos" = ungated, "val_loss" = the old behaviour)
 RESELECT_PACKS = True         # after training: re-score every packs/stepNNNNNN.pt with the CURRENT
@@ -696,6 +702,20 @@ if PREVIEW_OFFSET:
     info(f"An extra grid renders the additive peak offset x{PREVIEW_OFFSET:g} (the offset* file). If its brows / "
          "eyes move clearly while the model-alone grid does not, the emotion motion is fine and the RENDERER is "
          "the bottleneck -> notebook 06 (or run the service with AVATAR_EMOTION_OFFSET).")
+if AMP_SWEEP_CFGS or AMP_SWEEP_OFFSETS:
+    _cfgs = AMP_SWEEP_CFGS or f"{DEFAULT_CFG:g}"
+    _offs = AMP_SWEEP_OFFSETS or "0"
+    info(f"Amplitude sweep (clamp OFF): cfg [{_cfgs}] x offset [{_offs}] -> {EVAL_DIR / 'amp'}. If one of "
+         "them shows a RECOGNISABLE expression and stays natural, amplitude (cfg / offset) can ship it and "
+         "nothing needs retraining. If they only become a stronger whole-frame shimmer, the renderer is the "
+         "limit and notebook 06 is the fix.")
+    psh(f'"$PY" -m qwen_avatar.emotion_preview --base {shlex.quote(str(ADAPTER))} --emotion {shlex.quote(str(PACK))} '
+        f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} '
+        f'--out {shlex.quote(str(EVAL_DIR / "amp"))} --cfg {_cfgs} --offset {_offs} --clamp 0 --seconds 8',
+        quiet=False)
+    for p in sorted((EVAL_DIR / "amp").glob("*.mp4")):
+        print(p.name)
+        show_video(p)
 info("Renderer: weights/renderer_narrow.pt (the ORIGINAL runtime renderer). Brows / forehead can look weak with it:")
 info("notebook 06 re-distils the renderer over emotional motion.")
 for p in sorted(EVAL_DIR.glob("*.mp4")):
