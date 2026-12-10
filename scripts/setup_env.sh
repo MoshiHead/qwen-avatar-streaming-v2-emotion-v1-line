@@ -16,6 +16,8 @@ MF="$HERE/.miniforge"; ENV="$HERE/env"
 MF_URL="${MF_URL:-https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh}"
 # keep every cache next to the package so it lands on the persistent volume, not the container disk
 export CONDA_PKGS_DIRS="$HERE/.cache/conda-pkgs" PIP_CACHE_DIR="$HERE/.cache/pip" TMPDIR="$HERE/.cache/tmp"
+# pip network robustness (some pod networks drop long idle connections)
+export PIP_DEFAULT_TIMEOUT=60 PIP_RETRIES=5
 mkdir -p "$CONDA_PKGS_DIRS" "$PIP_CACHE_DIR" "$TMPDIR"
 log(){ printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die(){ printf '\033[31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -44,6 +46,20 @@ PY="$ENV/bin/python"
 "$PY" -c 'import sys; assert sys.version_info[:2] == (3, 10), sys.version' || die "env python is not 3.10"
 "$PY" -m pip install -q --upgrade pip
 
+# Some pod images / pip configs / exported PIP_* vars point pip at a partial mirror that does not
+# carry the older Python-3.10 wheels this project pins (observed: aiohttp==3.10.11 "from versions:
+# none" while the real PyPI still hosts it, not yanked, requires-python >=3.8). Install the normal
+# way first; if that fails, print WHICH index pip is using, then retry once against the real PyPI
+# with a cold cache (a corrupted http cache entry on a reused volume shows the same symptom).
+req_install() {
+  if "$PY" -m pip install --retries 5 --timeout 60 -r "$1"; then return 0; fi
+  log "pinned install of $(basename "$1") failed -- pip's active index / config:"
+  "$PY" -m pip config list 2>/dev/null | sed 's/^/    /' || true
+  env | grep -E '^PIP_[A-Za-z_]+=' | sed 's/^/    /' || true
+  log "retrying $(basename "$1") against the real PyPI (https://pypi.org/simple, cold cache)"
+  "$PY" -m pip install --no-cache-dir --retries 5 --timeout 60 --index-url https://pypi.org/simple -r "$1"
+}
+
 log "4/5  torch/torchaudio/torchvision/triton for CUDA 12.8, then requirements.txt (~5 GB)"
 if ! "$PY" -c 'import torch, sys; sys.exit(0 if torch.version.cuda and torch.cuda.is_available() else 1)' 2>/dev/null; then
   "$PY" -m pip install -r "$HERE/requirements-x86-torch.txt" \
@@ -51,10 +67,12 @@ if ! "$PY" -c 'import torch, sys; sys.exit(0 if torch.version.cuda and torch.cud
 fi
 "$PY" -c 'import torch, sys; print("    torch", torch.__version__, "CUDA", torch.version.cuda, "|", torch.cuda.get_device_name(0)); sys.exit(0 if torch.cuda.is_available() else 1)' \
   || die "torch cannot see the GPU"
-"$PY" -m pip install -r "$HERE/requirements.txt" || die "pip install -r requirements.txt failed"
+req_install "$HERE/requirements.txt" \
+  || die "pip install -r requirements.txt failed (also against https://pypi.org/simple -- see the index diagnostics above)"
 
 log "5/5  sphn + TensorRT from pip (on a Jetson these come from src/pylibs and JetPack)"
-"$PY" -m pip install -r "$HERE/requirements-x86-extra.txt" || die "sphn/TensorRT install failed"
+req_install "$HERE/requirements-x86-extra.txt" \
+  || die "sphn/TensorRT install failed (also against https://pypi.org/simple -- see the index diagnostics above)"
 # uvloop (pulled in by uvicorn[standard]) made every 80 ms step ~13 ms slower on the reference box
 "$PY" -m pip uninstall -y -q uvloop 2>/dev/null || true
 "$PY" - <<'T' || die "installed, but the environment check failed"
