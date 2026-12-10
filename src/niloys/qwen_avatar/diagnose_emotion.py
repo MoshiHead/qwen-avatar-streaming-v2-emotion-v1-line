@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 import torch
+import torch.nn.functional as Fn
 
 _NILOYS = str(Path(__file__).resolve().parent.parent)
 if _NILOYS not in sys.path:
@@ -101,6 +102,7 @@ def main() -> int:
           f"motion_gain={gain:.2f}")
 
     rows = []
+    faces = {}          # tag -> downsampled luminance [F,1,32,32]: the renderer-response comparison
 
     def run(tag, pred_n, raw_n, denorm, clamp: float = 0.0, L: int = 0, raw_limit=None):
         """pred_n: the SHOWN (service-like, clamp active) motion; raw_n: the same run WITHOUT the
@@ -122,6 +124,8 @@ def main() -> int:
         raw_unc_max = float(raw_unc.abs().max())
         fr = render_motion(D, raw_shown)
         fs = frame_stats(fr)
+        # compact luminance signature (300 x 32 x 32) for the renderer-response comparison below
+        faces[tag] = Fn.adaptive_avg_pool2d(fr.mean(dim=1, keepdim=True), 32).clone()
         finite = ms["finite"] and rms["finite"] and math.isfinite(raw_max) and math.isfinite(raw_unc_max)
         in_limit = raw_limit is None or (raw_max <= raw_limit and raw_unc_max <= raw_limit)
         not_flat = fs["flat"] <= fs["n"] // 2
@@ -184,6 +188,34 @@ def main() -> int:
                     raw = free_run_emotion(model, x, e, cfg)
                     model.set_runtime(clamp=clamp)
                 emo_ok &= run(tag, pred, raw, emo_denorm, clamp, L, raw_limit)
+
+        # Renderer response: how much the FACE actually changes between the original adapter and each
+        # label at the same guidance. Motion in range + a nearly identical face here means the RENDERER
+        # does not draw the expression (notebook 06), NOT that the emotion adapter is wrong.
+        print("\n[diagnose] renderer response vs the original adapter (same cfg): mean |dpixel| in 0-255 "
+              "units and the share of pixels that change by more than 2/255")
+        weak = []
+        for cfg in cfgs:
+            ref = faces.get(f"none cfg {cfg:g}")
+            if ref is None:
+                continue
+            for e in range(1, 6):
+                tag = f"{EMOTION_NAMES[e]} cfg {cfg:g}"
+                cur = faces.get(tag)
+                if cur is None:
+                    continue
+                d = (cur - ref).abs()
+                md = float(d.mean()) * 255.0
+                frac = float((d > 2.0 / 255).float().mean()) * 100.0
+                flag = "   <- the face barely changes: RENDERER-limited" if frac < 0.5 else ""
+                print(f"[diagnose] {tag:20s} mean|dpix|={md:6.2f}/255  changed={frac:5.2f}% of pixels{flag}")
+                if frac < 0.5:
+                    weak.append(tag)
+        if weak:
+            print(f"  RENDERER: the motion is in range but the rendered face barely moves for {weak}. The "
+                  f"emotion adapter is therefore NOT the bottleneck -- the renderer is. Re-distil it on "
+                  f"emotional motion (notebook 06); meanwhile --offset 1 (or AVATAR_EMOTION_OFFSET=1) makes "
+                  f"the same expression visible with the current renderer.")
 
     print("\n[diagnose] summary")
     if not base_ok:

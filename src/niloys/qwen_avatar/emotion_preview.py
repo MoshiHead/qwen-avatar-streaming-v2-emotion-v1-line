@@ -229,6 +229,8 @@ def main():
             tag = f"{Path(w).stem}_emotions_cfg{cfg:g}"
             if clamp is not None:
                 tag += f"_clamp{float(clamp):g}"
+            if a.offset:
+                tag += f"_off{a.offset:g}"
             out = out / f"{tag}.mp4"
         p = make_grid_video(model, base_pack, D, mimi, w, out, emos, cfg, a.strength, a.offset, a.gain,
                             a.seconds, device=dev)
