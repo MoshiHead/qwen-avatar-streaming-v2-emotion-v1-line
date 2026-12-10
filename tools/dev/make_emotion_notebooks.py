@@ -347,10 +347,10 @@ so the emotion row is open loop and an emotion error can never accumulate throug
 (this is what broke the V1/V2 packs: the emotion row fed on its own output and diverged, e.g.
 happy/surprise pinned at the clamp). Training uses exactly that free-run base trajectory as the motion
 context - the PersonaPlex V4 'neutral-context' fix, but exact. Free-running on the streaming voice is
-*tested* (stability + lip-sync + expression probe at guidance 1.0/1.5/2.0), the best checkpoint is picked
-by that test-voice score, a pack is kept at **every** evaluation (`runs/<run>/packs/`), and a runtime
-motion clamp stored in the pack is the last safety net. A pack that fails the stability gate in
-Section 9 is not exported.
+*tested* (raw-motion stability + lip-sync + expression probe at guidance 1.0/1.5/2.0, on the
+runtime-visible steps), the best checkpoint is picked by that test-voice score, a pack is kept at
+**every** evaluation (`runs/<run>/packs/`), and a runtime motion clamp stored in the pack is the
+last safety net. A pack that fails the stability gate in Section 9 is not exported.
 
 **Pod:** one NVIDIA GPU ≥ 16 GB free (stop Aiden first if it shares the GPU), `/workspace` volume.
 **Emotion dataset** (the one used for PersonaPlex), e.g. `/workspace/emotion_dataset/`:
@@ -599,13 +599,16 @@ if rc is not None:
 The pack is loaded exactly like the service loads it (LoRA merged, CUDA graph). Then, in order:
 
 1. **Re-select** (`qwen_avatar.reselect_emotion`): re-scores every per-evaluation pack with the current
-   metrics (the runtime discards the first L lookahead outputs; the metrics do too) and applies the winner.
-   Instant for a freshly trained run; re-evaluates packs trained before a metrics fix.
+   metrics (runtime-visible steps + raw-motion stability) and applies the winner. Instant for a freshly
+   trained run; re-evaluates packs trained before a metrics fix.
 2. **Runtime test** (`test_emotion`): architecture + the stability gate on the TEST voice -- every emotion at
-   guidance 1.0 / default / 2.0 must free-run without a motion runaway and keep its lip-sync. A pack that
-   fails here would break the video at runtime (frames disappear) and **must not be exported**.
+   guidance 1.0 / default / 2.0 must keep its RAW motion (after the service's `motion_gain`) within the
+   renderer-safe range (the original adapter's raw maximum + 2x the largest expression offset; a conservative
+   proxy for the renderer's training distribution) and keep its lip-sync. A pack that fails here would break
+   the video at runtime (frames disappear) and **must not be exported**.
 3. **Diagnose** (`diagnose_emotion`): the same free-runs plus what the renderer receives and produces
-   (flat / black / white frame counts), for the base adapter and every emotion.
+   (raw motion range, flat / black / white frame counts), for the base adapter and every emotion. It runs even
+   when the runtime test fails, so a failing pack still produces its renderer evidence.
 4. **2×3 grids** on the test audio at guidance 1.0 / 1.5 / 2.0. **Judge:** every panel speaks in sync;
    the labels differ visibly (brows, eyes, mouth corners); `none` (not shown) is the original avatar.
    If expressions are weak, use a higher `EMOTION_CFG` at runtime (or `EMOTION_OFFSET` 0.3-0.6) before retraining.
@@ -633,25 +636,24 @@ rc, out = psh(f'"$PY" -m qwen_avatar.test_emotion --base {shlex.quote(str(ADAPTE
               f'--wav {shlex.quote(str(TEST))} --mimi "$W/mimi.safetensors"', check=False)
 if rc != 0:
     _gate_ok = False
-    _m = ("The trained pack failed the runtime/stability test (output above): motion runs away or "
-          "lip-sync is lost on the test voice. Do NOT stream it. Check the per-evaluation packs in "
-          f"{RUN}/packs (an earlier step may pass), or retrain.")
-    if SMOKE_TEST:
-        warn(_m + "  -- at 1500 smoke steps this can still be marginal; the REAL run enforces this gate.")
-    else:
-        fail(_m)
+    _m = ("The trained pack failed the runtime/stability test (output above): raw motion leaves the "
+          "renderer-safe range, or lip-sync / expression size is wrong. Do NOT stream it. Check the "
+          f"per-evaluation packs in {RUN}/packs (an earlier step may pass), or retrain.")
+    warn(_m)          # diagnose still runs below -- its raw-range / flat-frame evidence is needed
 rc, out = psh(f'"$PY" -m qwen_avatar.diagnose_emotion --base {shlex.quote(str(ADAPTER))} '
               f'--emotion {shlex.quote(str(PACK))} --renderer "$W/renderer_narrow.pt" '
               f'--mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} --device cuda', check=False)
 if rc != 0:
     _gate_ok = False
-    _m = "diagnose_emotion found an unstable run (output above): do NOT export or stream this pack."
+    warn("diagnose_emotion found an unstable run (output above): do NOT export or stream this pack.")
+if not _gate_ok:
     if SMOKE_TEST:
-        warn(_m + "  -- smoke mode: continuing to check the export mechanics.")
+        warn("Stability gate FAILED -- the exported pack is diagnosis-only. Smoke mode continues to "
+             "check the export mechanics; the REAL run refuses to export.")
     else:
-        fail(_m)
-if _gate_ok:
-    ok("Stability gate passed: no motion runaway, lip-sync preserved on the test voice.")
+        fail("Stability gate FAILED (runtime test and/or diagnose above): this pack must not be exported.")
+else:
+    ok("Stability gate passed: raw motion within the renderer-safe range, lip-sync preserved.")
 EVAL_DIR = RUN / "final_grids"
 psh(f'"$PY" -m qwen_avatar.emotion_preview --base {shlex.quote(str(ADAPTER))} --emotion {shlex.quote(str(PACK))} '
     f'--renderer "$W/renderer_narrow.pt" --mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} '

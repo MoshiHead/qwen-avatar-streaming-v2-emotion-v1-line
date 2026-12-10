@@ -30,10 +30,11 @@ The PersonaPlex recipe (train_emotion_lora.ipynb, EMOTION_V5), mapped onto the c
   * 1/sqrt(freq) class re-weighting, WarmupEMA 0.999, AdamW (LoRA 1e-4, emotion 2e-4, wd 1e-4),
     warmup + cosine, grad clip 1.0, bf16 autocast
   * evaluation: held-out loss, free-running error, the expression probe on neutral held-out audio,
-    and the TEST-VOICE evaluation (--test_wav, the streaming pipeline's voice): free-running
-    stability, lip-sync preservation and the expression probe at guidance 1.0/default/2.0
+    and the TEST-VOICE evaluation (--test_wav, the streaming pipeline's voice): raw-motion
+    stability (renderer-safe limit = the original adapter's raw max + 2x the largest expression
+    offset), lip-sync preservation and the expression probe at guidance 1.0/default/2.0
   * best checkpoint by --select_by (default stable_score: the test-voice expression probe, gated
-    by stability and lip-sync); a pack is saved at EVERY evaluation (packs/stepNNNNNN.pt);
+    by raw-motion stability and lip-sync); a pack is saved at EVERY evaluation (packs/stepNNNNNN.pt);
     early stopping after --early_stop evaluations without improvement
 
 Single GPU or DDP (torchrun), resumable (OUT/checkpoints/latest.pt).
@@ -475,32 +476,52 @@ def evaluate(model, clips, args, pad, device, offsets_peak, max_clips=48, probe_
 
 
 @torch.no_grad()
-def test_voice_eval(model, args, pad, device, offsets_peak, mimi):
+def test_voice_eval(model, args, pad, device, offsets_peak, mimi, gain: float = 1.0):
     """Free-run the TEST voice (--test_wav: the streaming pipeline's voice, OOD for the dataset)
     with every emotion at cfg 1.0 / default / 2.0. This is the deployment-like check the dataset
-    probe cannot give: stability (no runaway), lip-sync preservation and the expression probe.
+    probe cannot give: stability (no renderer-saturating raw motion), lip-sync preservation and
+    the expression probe.
 
-    The student consumes audio step t and outputs the motion of step t-L; the runtime NEVER
-    displays the first L outputs (service DelayLine / run_clip discard them -- they are the
-    lookahead warm-up on a zero motion context). All metrics below therefore use the
-    runtime-visible steps [L:]; the warm-up maximum is reported separately as
-    ood_startup_motion (diagnostic only, never a gate)."""
+    Two corrections versus the first version:
+      * The first L outputs are the lookahead warm-up the runtime never displays (DelayLine /
+        run_clip discard them); every metric uses the runtime-visible steps [L:] and the warm-up
+        maximum is only reported (ood_startup_motion).
+      * Stability is judged in RAW motion units, because that is what the renderer receives.
+        A normalized value can look large simply because a dimension has a small motion_std.
+        The safe raw limit is the ORIGINAL adapter's raw maximum on the same audio plus twice the
+        largest data expression offset (the brows/eyes/mouth-corner displacement the label adds).
+        The service's motion_gain (the base adapter's suggested_gain) is applied before
+        denormalisation, so the measured raw motion is exactly what the renderer would receive.
+    """
     from qwen_avatar.emotion_preview import audio_features
     from qwen_avatar.features import load_audio, stack_context
     k, L = args.context, args.lookahead
     feats = audio_features(mimi, load_audio(args.test_wav), L, device)      # [n+L,520]
     x = stack_context(feats.float(), k, torch.as_tensor(pad, device=device))
     std, mean = model.motion_std.cpu(), model.motion_mean.cpu()
+    gain = float(gain or 1.0)
     cfgs = sorted({1.0, float(args.default_cfg), 2.0})
-    null_fr, worst, startup = {}, 0.0, 0.0
+
+    # ---- the ORIGINAL adapter's raw motion on this exact audio = the renderer-safe reference
+    # (motion_gain is the service's articulation restoration; the renderer sees the GAINED motion)
+    null_fr, norm_max, startup, base_raw_max = {}, 0.0, 0.0, 0.0
     for cfg in cfgs:
         fr = free_run_ids(model, [x], [NULL_IDX], device, cfg=cfg)[0]
         if L > 0:
             startup = max(startup, float(fr[:L].abs().max()))
         fr = fr[L:]                                                        # runtime-visible steps
         null_fr[cfg] = fr
-        worst = max(worst, float(fr.abs().max()))
-    lips, coss, strs = [], [], []
+        gfr = fr.reshape(-1, 32) * gain
+        norm_max = max(norm_max, float(gfr.abs().max()))
+        raw = gfr * std + mean
+        base_raw_max = max(base_raw_max, float(raw.abs().max()))
+    off_norms = [float(torch.as_tensor(offsets_peak[e]).float().norm()) for e in range(1, NUM_EMOTIONS)]
+    off_max = max([o for o in off_norms if o > 1e-6] or [0.0])
+    raw_margin = 2.0 * off_max if off_max > 1e-6 else 6.0
+    raw_limit = base_raw_max + raw_margin
+
+    lips, coss, strs, raw_max = [], [], [], 0.0
+    raw_stable = bool(np.isfinite(base_raw_max))
     for cfg in cfgs:
         b_ = null_fr[cfg].reshape(-1, 64)
         vb = b_[1:] - b_[:-1]
@@ -510,29 +531,41 @@ def test_voice_eval(model, args, pad, device, offsets_peak, mimi):
             if L > 0:
                 startup = max(startup, float(fr[:L].abs().max()))
             fr = fr[L:]                                                    # runtime-visible steps
-            worst = max(worst, float(fr.abs().max()))
+            gfr = fr.reshape(-1, 32) * gain
+            norm_max = max(norm_max, float(gfr.abs().max()))
+            raw = gfr * std + mean
+            rmax = float(raw.abs().max())
+            raw_max = max(raw_max, rmax)
+            raw_stable = raw_stable and bool(np.isfinite(rmax) and rmax <= raw_limit)
             a_ = fr.reshape(-1, 64)
             va = (a_[1:] - a_[:-1])
             va = (va - va.mean(0)).flatten()
             lips.append(float((va * vb).sum() / (va.norm() * vb.norm()).clamp_min(1e-8)))
-            d = (fr.reshape(-1, 32).mean(0).cpu() * std + mean) - \
-                (null_fr[cfg].reshape(-1, 32).mean(0).cpu() * std + mean)
+            d = ((fr.reshape(-1, 32).mean(0).cpu() -
+                  null_fr[cfg].reshape(-1, 32).mean(0).cpu()) * gain) * std
             off = torch.as_tensor(offsets_peak[e]).float()
             if float(off.norm()) > 1e-6:
                 coss.append(float(F.cosine_similarity(d, off, dim=0)))
                 strs.append(float(d.norm() / off.norm().clamp_min(1e-8)))
-    return {"ood_max_motion": worst,
+    return {"ood_norm_max": norm_max,
             "ood_startup_motion": startup,
-            "ood_stable": bool(np.isfinite(worst) and worst < max(8.0, float(args.motion_clamp))),
+            "ood_raw_base": base_raw_max,
+            "ood_raw_margin": raw_margin,
+            "ood_raw_limit": raw_limit,
+            "ood_raw_max": raw_max,
+            "ood_stable": bool(raw_stable),
             "ood_lipsync": float(np.mean(lips)),
             "ood_probe_cos": float(np.nanmean(coss)) if coss else float("nan"),
-            "ood_probe_strength": float(np.nanmean(strs)) if strs else float("nan")}
+            "ood_probe_strength": float(np.nanmean(strs)) if strs else float("nan"),
+            "eval_version": 2}
 
 
 def select_score(ev: dict, select_by: str) -> float:
     """Higher is better. stable_score (default): expression direction on the TEST voice (falls
-    back to the dataset probe when no test wav), hard-gated by OOD stability and lip-sync, so a
-    free-running runaway can never be exported as best. val_loss: the old behaviour."""
+    back to the dataset probe when no test wav), hard-gated by OOD RAW-motion stability (the
+    renderer-relevant gate; a pack whose raw motion leaves the renderer-safe range can never win)
+    and lip-sync, so a free-running runaway can never be exported as best. val_loss: the old
+    behaviour."""
     if select_by == "val_loss":
         return -float(ev.get("val_loss", float("inf")))
     s = float(ev.get("ood_probe_cos", ev.get("probe_cos", float("nan"))))
@@ -655,6 +688,7 @@ def main():
     base_pack = load_base_pack(args.base)
     af = base_pack["audio_features"]
     args.context, args.lookahead = int(af["context"]), int(af["lookahead"])
+    args.motion_gain = float(base_pack.get("suggested_gain", 1.0) or 1.0)
     pad = np.asarray(af["pad"], np.float32)
     index = load_index(data)
     spec = index.get("spec", {})
@@ -851,7 +885,8 @@ def main():
                             from qwen_avatar.features import load_mimi_encoder as _lme
                             test_voice_eval.mimi = _lme(args.mimi, device)
                         ev.update(test_voice_eval(model, args, pad, device, offsets_peak,
-                                                  test_voice_eval.mimi))
+                                                  test_voice_eval.mimi,
+                                                  gain=float(args.motion_gain)))
                     except Exception as e_:                               # noqa: BLE001
                         log(f"test-voice evaluation failed (selection falls back to the dataset "
                             f"probe): {e_!r}")

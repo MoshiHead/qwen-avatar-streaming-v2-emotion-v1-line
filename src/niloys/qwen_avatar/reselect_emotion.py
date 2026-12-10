@@ -6,14 +6,18 @@
 
 Why: the early V3 smoke run was evaluated with a bug -- the metrics included the first L
 lookahead outputs that the runtime never displays (DelayLine / run_clip discard them), so every
-checkpoint was marked unstable and the weak step-250 pack was exported. This tool re-runs the
-test-voice evaluation (runtime-visible steps only, qwen_avatar.train_emotion.test_voice_eval) on
-every packs/stepNNNNNN.pt, prints one line per pack, picks the best by --select_by (default
-stable_score: stability + lip-sync gated expression quality) and, with --apply, writes it to
-run/emotion_adapter.pt + run/best.pt with the corrected eval metadata.
+checkpoint was marked unstable and the weak step-250 pack was exported. The current metrics also
+judge stability in RAW motion units (what the renderer receives), because a large normalized
+value can simply mean a dimension with a small motion_std. This tool re-runs the test-voice
+evaluation (runtime-visible steps + raw-motion stability,
+qwen_avatar.train_emotion.test_voice_eval) on every packs/stepNNNNNN.pt, prints one line per
+pack, picks the best by --select_by (default stable_score: stability + lip-sync gated expression
+quality) and, with --apply, writes it to run/emotion_adapter.pt + run/best.pt with the corrected
+eval metadata.
 
-Packs whose stored eval already contains the corrected metric set (ood_startup_motion) are
-reused as-is unless --force is given, so re-running this on a freshly trained run is instant.
+Packs whose stored eval already carries the CURRENT metric version (eval_version == 2: raw-motion
+stability + runtime-visible steps) are reused as-is unless --force is given; packs trained with an
+older metric set are re-evaluated automatically.
 Exit code: 0 = a stable pack was found (and applied with --apply), 2 = none passed the gate.
 """
 from __future__ import annotations
@@ -74,20 +78,22 @@ def main() -> int:
     base_pack = load_base_pack(a.base)
     af = base_pack["audio_features"]
     k, L = int(af["context"]), int(af["lookahead"])
+    gain = float(base_pack.get("suggested_gain", 1.0) or 1.0)
     pad = np.asarray(af["pad"], np.float32)
     dev = torch.device(a.device)
     mimi = load_mimi_encoder(a.mimi, dev)
 
     print(f"[reselect] {len(packs)} packs in {run} | base {Path(a.base).name} | test voice "
-          f"{Path(a.test_wav).name} | metrics on runtime-visible steps [L:] with L={L}")
+          f"{Path(a.test_wav).name} | metrics on runtime-visible steps [L:] with L={L} | "
+          f"motion_gain={gain:.2f}")
     print(f"[reselect] {'step':>7} {'stable':>7} {'lipsync':>8} {'probe_cos':>9} "
-          f"{'strength':>8} {'max|m|':>7} {'score':>9}  src")
+          f"{'strength':>8} {'raw|max|':>8} {'score':>9}  src")
 
     best_path, best_score, best_ev = None, -float("inf"), None
     for p in packs:
         model, _c, _bp, ep = load_emotion_student(a.base, p, dev, verbose=False)
         ev0 = dict(ep.get("eval") or {})
-        if a.force or "ood_startup_motion" not in ev0:
+        if a.force or int(ev0.get("eval_version", 0) or 0) < 2:
             ns = SimpleNamespace(context=k, lookahead=L, test_wav=a.test_wav,
                                 default_cfg=(a.default_cfg if a.default_cfg > 0
                                              else float((ep.get("defaults") or {}).get("cfg_scale", 1.5))),
@@ -95,7 +101,7 @@ def main() -> int:
                                               else float(ep.get("motion_clamp") or 0.0)))
             offs = torch.as_tensor((ep.get("offsets") or {}).get("peak")
                                    or torch.zeros(7, 32).tolist()).float()
-            ev = test_voice_eval(model, ns, pad, dev, offs, mimi)
+            ev = test_voice_eval(model, ns, pad, dev, offs, mimi, gain=gain)
             for key in ("val_loss", "val_mse", "val_expr", "val_preserve", "free_nmse", "free_corr",
                         "probe_cos", "probe_strength", "probe_neutral_shift", "probe"):
                 if key in ev0:
@@ -110,7 +116,7 @@ def main() -> int:
               f"{float(ev.get('ood_lipsync', float('nan'))):>8.3f} "
               f"{float(ev.get('ood_probe_cos', float('nan'))):>9.3f} "
               f"{float(ev.get('ood_probe_strength', float('nan'))):>8.3f} "
-              f"{float(ev.get('ood_max_motion', float('nan'))):>7.2f} {score:>9.3f}  {src}")
+              f"{float(ev.get('ood_raw_max', ev.get('ood_max_motion', float('nan')))):>8.2f} {score:>9.3f}  {src}")
         if score > best_score and score > -1e8:
             best_path, best_score, best_ev = p, score, ev
         del model

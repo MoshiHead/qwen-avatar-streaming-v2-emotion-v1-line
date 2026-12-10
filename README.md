@@ -165,7 +165,14 @@ so train == runtime by construction. Free-running on the test voice is
 tested (`test_voice_eval`: stability, lip-sync, expression probe at cfg 1.0/default/2.0) on the
 **runtime-visible steps only**: the student outputs step t-L for audio step t, so the first L
 lookahead outputs are a zero-context warm-up the service never displays (`DelayLine` / `run_clip`
-discard them); their maximum is logged as `ood_startup_motion` but never gates.
+discard them); their maximum is logged as `ood_startup_motion` but never gates. Stability itself is
+judged in **raw motion units** (what the renderer receives): the safe limit is the original
+adapter's raw maximum on the same audio plus twice the largest data expression offset, because a
+large *normalized* value can simply mean a dimension with a small `motion_std`. The service's
+`motion_gain` (the base adapter's `suggested_gain`) is applied before denormalisation, so the gate
+measures the exact motion the renderer would receive. (This raw limit is
+a conservative proxy for the renderer's training distribution; `diagnose_emotion` additionally
+counts flat/black/white rendered frames.)
 `--select_by stable_score` (default) picks the best checkpoint by that probe gated on stability and lip-sync,
 a pack is saved at every evaluation (`runs/<run>/packs/stepNNNNNN.pt`), early stopping ends training when the
 score stops improving, and a motion clamp stored in the pack (`motion_clamp`) bounds the shown

@@ -7,9 +7,10 @@
 For the base adapter and for every emotion label at several guidance values, on the REAL test
 voice, it free-runs the exact runtime step and reports, per run:
 
-    motion   max |normalized motion| and the first step beyond 6 (the runaway detector)
-    render   what the renderer receives (raw motion range) and produces (frame mean/std,
-             near-flat / black / white frames -- the "disappearing video" symptom)
+    motion   max |normalized motion|, the first step beyond 6, and the RAW motion maximum
+             (what the renderer actually receives -- stability is judged in raw units)
+    render   the raw motion range and the produced frame mean/std,
+             near-flat / black / white frames -- the "disappearing video" symptom
 
 Exit code: 0 = every run stable, 2 = an emotion run is unstable (do not stream that pack),
 1 = usage/loading error.
@@ -17,6 +18,7 @@ Exit code: 0 = every run stable, 2 = an emotion run is unstable (do not stream t
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -86,62 +88,83 @@ def main() -> int:
     base_pack = load_base_pack(a.base)
     af = base_pack["audio_features"]
     k, L = int(af["context"]), int(af["lookahead"])
+    gain = float(base_pack.get("suggested_gain", 1.0) or 1.0)
     D, _ = load_renderer(a.renderer, dev)
     mimi = load_mimi_encoder(a.mimi, dev)
     pcm = load_audio(a.wav)[: int(a.seconds * 24000)]
     x = stack_context(audio_features(mimi, pcm, L, dev).float(), k,
                       torch.as_tensor(af["pad"], device=dev))
-    print(f"[diagnose] {a.wav}: {x.shape[0]} steps ({x.shape[0] * 0.08:.1f} s), device {dev}")
+    print(f"[diagnose] {a.wav}: {x.shape[0]} steps ({x.shape[0] * 0.08:.1f} s), device {dev}, "
+          f"motion_gain={gain:.2f}")
 
     rows = []
 
-    def run(tag, pred_n, raw_n, denorm, clamp: float = 0.0, L: int = 0):
+    def run(tag, pred_n, raw_n, denorm, clamp: float = 0.0, L: int = 0, raw_limit=None):
         """pred_n: the SHOWN (service-like, clamp active) motion; raw_n: the same run WITHOUT the
         clamp (identical when the clamp never engages). The first L outputs are the lookahead
         warm-up the runtime never displays (DelayLine / run_clip discard them), so every stat and
-        every rendered frame uses the runtime-visible steps [L:]; the warm-up maximum is printed
-        separately and never gates."""
+        every rendered frame uses the runtime-visible steps [L:].
+
+        Stability is judged in RAW motion units (what the renderer receives), not normalized
+        units: a large normalized value can simply mean a dimension with a small motion_std.
+        raw_limit = the original adapter's raw maximum on this audio + 2x the largest data
+        expression offset. The normalized clamp is reported as a diagnostic only."""
         vis = pred_n[L:] if L > 0 else pred_n
         rvis = raw_n[L:] if L > 0 else raw_n
         ms, rms = motion_stats(vis), motion_stats(rvis)
         warm = float(pred_n[:L].abs().max()) if L > 0 else 0.0
-        raw = denorm(vis).reshape(-1, 32)
-        fr = render_motion(D, raw)
+        raw_shown = denorm(vis).reshape(-1, 32)
+        raw_unc = denorm(rvis).reshape(-1, 32)
+        raw_max = float(raw_shown.abs().max())
+        raw_unc_max = float(raw_unc.abs().max())
+        fr = render_motion(D, raw_shown)
         fs = frame_stats(fr)
-        lim = max(STABLE_MAX + 2.0, clamp + 1.0)
-        stable = ms["finite"] and ms["max"] < lim and rms["finite"] and rms["max"] < lim
+        finite = ms["finite"] and rms["finite"] and math.isfinite(raw_max) and math.isfinite(raw_unc_max)
+        in_limit = raw_limit is None or (raw_max <= raw_limit and raw_unc_max <= raw_limit)
+        not_flat = fs["flat"] <= fs["n"] // 2
+        stable = bool(finite and in_limit and not_flat)
         pinned = clamp > 0 and ms["max"] >= clamp * 0.99
-        rows.append((tag, ms, rms, fs, stable, pinned))
+        rows.append((tag, ms, rms, fs, stable, pinned, raw_max, raw_unc_max))
         suffix = ""
-        if pinned and rms["max"] >= lim:
-            suffix = "  CLAMP-REACHED, unclamped motion diverges"
+        if pinned and raw_unc_max > (raw_limit if raw_limit is not None else float("inf")):
+            suffix = "  CLAMP-REACHED, unclamped RAW motion exceeds the renderer-safe limit"
         elif pinned:
-            suffix = "  CLAMP-REACHED (expression clipped at the limit)"
+            suffix = "  CLAMP-REACHED (normalized); raw motion is within the safe limit"
         print(f"[diagnose] {tag:22s} max|m|={ms['max']:8.2f} first>6 step={ms['first_over']:5d} "
-              f"tail|m|={ms['tail_mean']:7.2f} unclamped={rms['max']:8.2f} warm-up={warm:6.2f} "
-              f"| renderer in [{float(raw.min()):9.1f},{float(raw.max()):9.1f}] "
+              f"tail|m|={ms['tail_mean']:7.2f} unclamped|m|={rms['max']:8.2f} warm-up={warm:6.2f} "
+              f"raw|max|={raw_max:7.2f} raw-unclamped={raw_unc_max:7.2f} "
+              f"| renderer in [{float(raw_shown.min()):9.1f},{float(raw_shown.max()):9.1f}] "
               f"| frames mean={fs['mean']:.3f} std={fs['std']:.4f} flat={fs['flat']}/{fs['n']} "
               f"black={fs['black']} white={fs['white']}"
               + suffix)
-        return stable and not pinned
+        return stable
 
     # 1 the ORIGINAL adapter: the reference (must be stable and well rendered)
     bm = CausalMotionStudent(StudentConfig(**base_pack["cfg"]))
     bm.load_state_dict(base_pack["model"])
     bm = bm.to(dev).eval()
     b_pred = free_run_base(bm, x)
-    base_ok = run("BASE original adapter", b_pred, b_pred, bm.denorm_motion, 0.0, L)
+    base_denorm = lambda m: bm.denorm_motion(m * gain)
+    base_ok = run("BASE original adapter", b_pred, b_pred, base_denorm, 0.0, L)
+    b_vis = b_pred[L:] if L > 0 else b_pred
+    base_raw_max = float(base_denorm(b_vis).reshape(-1, 32).abs().max())
 
     # 2 the emotion pack per label x guidance
-    emo_ok, ran = True, False
+    emo_ok, ran, raw_limit = True, False, None
     if a.emotion:
         ran = True
         model, _c, _bp, ep = load_emotion_student(a.base, a.emotion, dev)
+        emo_denorm = lambda m: model.denorm_motion(m * gain)
         dflt = float((ep.get("defaults") or {}).get("cfg_scale", 1.5))
         cfgs = sorted({float(v) for v in a.cfg.split(",") if v.strip()} or {1.0, dflt, 2.0})
         clamp = float(ep.get("motion_clamp") or 0.0)
+        offs = torch.as_tensor((ep.get("offsets") or {}).get("peak") or torch.zeros(7, 32).tolist()).float()
+        off_max = max([float(offs[e].norm()) for e in range(1, 6) if float(offs[e].norm()) > 1e-6] or [0.0])
+        raw_margin = 2.0 * off_max if off_max > 1e-6 else 6.0
+        raw_limit = base_raw_max + raw_margin
         print(f"[diagnose] emotion pack step {ep.get('step')}, motion_clamp={clamp:g}, cfgs {cfgs} "
-              f"(first {L} warm-up outputs per run are discarded, as the runtime does)")
+              f"(first {L} warm-up outputs per run are discarded, as the runtime does; "
+              f"raw-safe limit {raw_limit:.1f} = base {base_raw_max:.1f} + {raw_margin:.1f})")
         for cfg in cfgs:
             for e in [NULL_IDX] + list(range(1, 6)):
                 tag = f"{EMOTION_NAMES.get(e, 'none')} cfg {cfg:g}"
@@ -152,25 +175,30 @@ def main() -> int:
                     model.set_runtime(clamp=0.0)
                     raw = free_run_emotion(model, x, e, cfg)
                     model.set_runtime(clamp=clamp)
-                emo_ok &= run(tag, pred, raw, model.denorm_motion, clamp, L)
+                emo_ok &= run(tag, pred, raw, emo_denorm, clamp, L, raw_limit)
 
     print("\n[diagnose] summary")
     if not base_ok:
         print("  DIAGNOSIS: the ORIGINAL adapter is already unstable on this audio -- the problem "
               "is the base adapter / renderer / audio, NOT the emotion pack.")
     if ran:
-        unstable = [t for t, ms, rms, fs, ok, pin in rows[1:] if not ok and not pin]
-        pinned = [(t, rms["max"]) for t, ms, rms, fs, ok, pin in rows[1:] if pin]
-        flat = [t for t, ms, rms, fs, ok, pin in rows[1:] if fs["flat"] > fs["n"] // 2]
+        unstable = [t for t, ms, rms, fs, ok, pin, r0, r1 in rows[1:] if not ok]
+        pinned = [(t, r1) for t, ms, rms, fs, ok, pin, r0, r1 in rows[1:] if pin]
+        flat = [t for t, ms, rms, fs, ok, pin, r0, r1 in rows[1:] if fs["flat"] > fs["n"] // 2]
         if unstable:
-            print(f"  DIAGNOSIS: the emotion adapter's free-running motion runs away for "
-                  f"{unstable} (guidance feedback compounds). Do NOT stream this pack; retrain.")
+            print(f"  DIAGNOSIS: the emotion adapter's RAW motion leaves the renderer-safe range or "
+                  f"renders flat frames for {unstable}. Do NOT stream this pack; retrain.")
         elif pinned:
             worst_raw = max(r for _t, r in pinned)
-            print(f"  DIAGNOSIS: {[t for t, _r in pinned]} reach the motion clamp on runtime-visible "
-                  f"frames (worst unclamped max|m|={worst_raw:.2f}). Expressions are clipped at the "
-                  f"limit -- frames still render (no disappearance), but the pack is exaggerated: "
-                  f"lower the guidance or retrain. Do NOT stream as-is.")
+            if raw_limit is not None and worst_raw <= raw_limit:
+                print(f"  DIAGNOSIS: {[t for t, _r in pinned]} reach the NORMALIZED motion clamp, but "
+                      f"their raw motion (worst {worst_raw:.2f}) is within the renderer-safe limit "
+                      f"{raw_limit:.1f}. Expressions may be clipped; consider a lower guidance. "
+                      f"The pack is streamable.")
+            else:
+                print(f"  DIAGNOSIS: {[t for t, _r in pinned]} reach the motion clamp and their "
+                      f"unclamped raw motion ({worst_raw:.2f}) exceeds the renderer-safe limit. "
+                      f"Do NOT stream as-is.")
         elif flat:
             print(f"  DIAGNOSIS: motion is in range but {flat} render flat frames -- the renderer "
                   f"cannot draw this motion (re-distil it with notebook 06).")

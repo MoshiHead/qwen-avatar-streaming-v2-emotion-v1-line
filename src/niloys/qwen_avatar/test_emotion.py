@@ -15,6 +15,10 @@ What is checked
   6  the try19 sampler (the service's) drives the emotion model unchanged; label "none" with guidance
      == the original adapter, a label switch changes the motion, CUDA graph == eager (on CUDA)
   7  gradients reach only LoRA + emotion conditioner (base frozen)
+  9  (with --emotion --wav --mimi) the TEST-voice gate: RAW motion within the renderer-safe range
+     (original adapter's raw maximum + 2x the largest expression offset), lip-sync preserved,
+     expression size in raw units -- all on the runtime-visible steps (the first L warm-up outputs
+     the service discards are excluded)
 """
 from __future__ import annotations
 
@@ -300,7 +304,7 @@ def main():
         offs = ep.get("offsets") or {}
         peak = torch.as_tensor(offs.get("peak") or torch.zeros(7, 32).tolist()).float()
         dcfg = float((ep.get("defaults") or {}).get("cfg_scale", 1.5))
-        lim = max(8.0, float(ep.get("motion_clamp") or 0.0)) + 1.0
+        gain = float(base_pack.get("suggested_gain", 1.0) or 1.0)
 
         def free(e, cf):
             st = tm.init_state(1, dev, torch.float32)
@@ -310,15 +314,25 @@ def main():
 
         # The runtime NEVER displays the first L outputs (DelayLine / run_clip discard them:
         # the lookahead warm-up on a zero motion context). Every metric below uses the
-        # runtime-visible steps [L:]; the warm-up maximum is printed for diagnosis only.
-        worst, lips, dsp, startup = 0.0, [], {}, 0.0
+        # runtime-visible steps [L:] and is measured in RAW motion units -- what the renderer
+        # receives -- because a large NORMALIZED value can simply mean a dimension with a small
+        # motion_std. The safe raw limit is the original adapter's raw maximum on this audio plus
+        # twice the largest data expression offset.
+        std, mean = tm.motion_std.cpu(), tm.motion_mean.cpu()
+        off_max = max([float(peak[e].norm()) for e in range(1, 6) if float(peak[e].norm()) > 1e-6] or [0.0])
+        raw_margin = 2.0 * off_max if off_max > 1e-6 else 6.0
+        norm_max, raw_max, startup, base_raw_max = 0.0, 0.0, 0.0, 0.0
+        lips, dsp = [], {}
         with torch.no_grad():
             for cf in sorted({1.0, dcfg, 2.0}):        # cf, not cfg: cfg is the StudentConfig
                 nul_full = free(NULL_IDX, cf)
                 if L > 0:
                     startup = max(startup, float(nul_full[:L].abs().max()))
                 nul = nul_full[L:]
-                worst = max(worst, float(nul.abs().max()))
+                gnul = nul * gain
+                norm_max = max(norm_max, float(gnul.abs().max()))
+                nul_raw = gnul.reshape(-1, 32).cpu() * std + mean
+                base_raw_max = max(base_raw_max, float(nul_raw.abs().max()))
                 vb = nul.reshape(-1, 64)
                 vb = vb[1:] - vb[:-1]
                 vb = (vb - vb.mean(0)).flatten()
@@ -327,30 +341,38 @@ def main():
                     if L > 0:
                         startup = max(startup, float(fr_full[:L].abs().max()))
                     fr = fr_full[L:]
-                    worst = max(worst, float(fr.abs().max()))
+                    gfr = fr * gain
+                    norm_max = max(norm_max, float(gfr.abs().max()))
+                    raw_fr = gfr.reshape(-1, 32).cpu() * std + mean
+                    raw_max = max(raw_max, float(raw_fr.abs().max()))
                     va = fr.reshape(-1, 64)
                     va = va[1:] - va[:-1]
                     va = (va - va.mean(0)).flatten()
                     lips.append(float((va * vb).sum() / (va.norm() * vb.norm()).clamp_min(1e-8)))
-                    dsp[e] = dsp.get(e, 0.0) + float((fr.reshape(-1, 32).mean(0).cpu() -
-                                                      nul.reshape(-1, 32).mean(0).cpu()).norm()) / 3.0
-        print(f"  [info] test voice (runtime-visible steps): max|motion|={worst:.2f} (limit {lim:.1f}), "
-              f"lip-sync vel corr={_mean(lips):.3f}, warm-up max|motion|={startup:.2f} (discarded by the "
-              f"runtime), displacements "
+                    # RAW displacement of the label (mean cancels; the service's motion gain applies)
+                    dsp[e] = dsp.get(e, 0.0) + float(((fr.reshape(-1, 32).mean(0).cpu() -
+                                                       nul.reshape(-1, 32).mean(0).cpu()) * gain * std).norm()) / 3.0
+        raw_limit = base_raw_max + raw_margin
+        print(f"  [info] test voice (runtime-visible steps, motion_gain={gain:.2f}): raw max|motion|={raw_max:.2f} "
+              f"(limit {raw_limit:.1f} = base {base_raw_max:.1f} + {raw_margin:.1f}), "
+              f"normalized max|motion|={norm_max:.2f}, lip-sync vel corr={_mean(lips):.3f}, "
+              f"warm-up max|motion|={startup:.2f} (discarded by the runtime), raw displacements "
               + json.dumps({EMOTION_NAMES[e]: round(v, 1) for e, v in dsp.items()}))
-        check("9a stable on the test voice (no runaway)", math.isfinite(worst) and worst < lim,
-              f"max|motion|={worst:.2f}")
+        check("9a stable on the test voice (raw motion within the renderer-safe limit)",
+              math.isfinite(raw_max) and raw_max <= raw_limit,
+              f"raw max|motion|={raw_max:.2f} (limit {raw_limit:.1f})")
         check("9b lip-sync preserved on the test voice", _mean(lips) >= 0.6,
               f"vel corr={_mean(lips):.3f}")
         ok_off = {e: float(peak[e].norm()) for e in range(1, 6) if float(peak[e].norm()) > 1e-6}
         if ok_off:
             ratio = max(dsp[e] / ok_off[e] for e in ok_off)
-            check("9c expression size within 4x the data offsets", ratio < 4.0, f"max ratio={ratio:.2f}")
+            check("9c expression size within 4x the data offsets (raw units)", ratio < 4.0,
+                  f"max ratio={ratio:.2f}")
         # 9d TRUE stability: free-run WITHOUT the clamp. The clamp is a runtime safety net, not a
         # crutch -- a pack that only stays in range because of it is exaggerated / pinned and must
         # not be exported. (The open-loop design in QWEN_EMOTION_V3 is what makes this pass.)
         tm.set_runtime(clamp=0.0)
-        worst_raw, startup_raw = 0.0, 0.0
+        raw_max_unc, norm_max_unc, startup_raw = 0.0, 0.0, 0.0
         with torch.no_grad():
             for cf in sorted({1.0, dcfg, 2.0}):
                 for e in range(1, 6):
@@ -358,11 +380,15 @@ def main():
                     if L > 0:
                         startup_raw = max(startup_raw, float(fr_full[:L].abs().max()))
                     fr = fr_full[L:]
-                    worst_raw = max(worst_raw, float(fr.abs().max()))
+                    gfr = fr * gain
+                    norm_max_unc = max(norm_max_unc, float(gfr.abs().max()))
+                    raw_fr = gfr.reshape(-1, 32).cpu() * std + mean
+                    raw_max_unc = max(raw_max_unc, float(raw_fr.abs().max()))
         tm.set_runtime(clamp=float(ep.get("motion_clamp") or 0.0))
-        check("9d stable WITHOUT the clamp (true stability)",
-              math.isfinite(worst_raw) and worst_raw < 8.0,
-              f"unclamped max|motion|={worst_raw:.2f} (warm-up {startup_raw:.2f}, discarded)")
+        check("9d stable WITHOUT the clamp (true raw-motion stability)",
+              math.isfinite(raw_max_unc) and raw_max_unc <= raw_limit,
+              f"unclamped raw max|motion|={raw_max_unc:.2f} (limit {raw_limit:.1f}; "
+              f"normalized {norm_max_unc:.2f}, warm-up {startup_raw:.2f}, discarded)")
 
     # 10 residual target + checkpoint selection (CPU math, no training)
     try:

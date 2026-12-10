@@ -131,17 +131,24 @@ def grid_frames(D, motions: torch.Tensor, labels, cols: int = 3, tile: int = 256
     return grid
 
 
+RAW_SANITY_MAX = 30.0      # generous raw-motion bound for the grids (the gate uses the base adapter
+                          # + expression offsets; this is only a last-resort diagnostic for previews)
+
+
 def motion_sanity(model, raw: torch.Tensor, labels, clamp: float = 0.0):
-    """Runaway detector for the grids: per-panel max |normalized motion| (should be ~< 6-8).
-    Returns (ok, lines); panels beyond the limit are marked UNSTABLE in their label."""
-    lim = max(8.0, float(clamp)) + 1.0
+    """Runaway detector for the grids: per-panel max |normalized motion| (informational) and max
+    RAW motion (what the renderer receives). A panel is marked UNSTABLE only if the raw motion is
+    non-finite or beyond RAW_SANITY_MAX; the real stability gate is test_emotion/diagnose_emotion.
+    Returns (ok, lines); bad panels are marked UNSTABLE in their label."""
     norm = model.norm_motion(raw.float())
     lines, ok = [], True
     for i, lb in enumerate(labels):
-        mx = float(norm[i].abs().max())
-        bad = not (mx < lim) or not torch.isfinite(norm[i]).all()
+        nmx = float(norm[i].abs().max())
+        rmx = float(raw[i].abs().max())
+        bad = (not torch.isfinite(raw[i]).all()) or rmx > RAW_SANITY_MAX
         ok = ok and not bad
-        lines.append(f"[emotion-preview] {lb}: max|motion|={mx:.2f}" + ("  <-- UNSTABLE" if bad else ""))
+        lines.append(f"[emotion-preview] {lb}: max|motion|={nmx:.2f} raw|max|={rmx:.2f}"
+                     + ("  <-- UNSTABLE" if bad else ""))
         if bad:
             labels[i] = lb + " UNSTABLE"
     return ok, lines
