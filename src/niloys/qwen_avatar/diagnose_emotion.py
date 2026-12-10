@@ -95,27 +95,42 @@ def main() -> int:
 
     rows = []
 
-    def run(tag, pred_n: torch.Tensor, denorm, clamp: float = 0.0):
-        ms = motion_stats(pred_n)
-        raw = denorm(pred_n).reshape(-1, 32)
+    def run(tag, pred_n, raw_n, denorm, clamp: float = 0.0, L: int = 0):
+        """pred_n: the SHOWN (service-like, clamp active) motion; raw_n: the same run WITHOUT the
+        clamp (identical when the clamp never engages). The first L outputs are the lookahead
+        warm-up the runtime never displays (DelayLine / run_clip discard them), so every stat and
+        every rendered frame uses the runtime-visible steps [L:]; the warm-up maximum is printed
+        separately and never gates."""
+        vis = pred_n[L:] if L > 0 else pred_n
+        rvis = raw_n[L:] if L > 0 else raw_n
+        ms, rms = motion_stats(vis), motion_stats(rvis)
+        warm = float(pred_n[:L].abs().max()) if L > 0 else 0.0
+        raw = denorm(vis).reshape(-1, 32)
         fr = render_motion(D, raw)
         fs = frame_stats(fr)
         lim = max(STABLE_MAX + 2.0, clamp + 1.0)
-        stable = ms["finite"] and ms["max"] < lim
+        stable = ms["finite"] and ms["max"] < lim and rms["finite"] and rms["max"] < lim
         pinned = clamp > 0 and ms["max"] >= clamp * 0.99
-        rows.append((tag, ms, fs, stable, pinned))
+        rows.append((tag, ms, rms, fs, stable, pinned))
+        suffix = ""
+        if pinned and rms["max"] >= lim:
+            suffix = "  CLAMP-REACHED, unclamped motion diverges"
+        elif pinned:
+            suffix = "  CLAMP-REACHED (expression clipped at the limit)"
         print(f"[diagnose] {tag:22s} max|m|={ms['max']:8.2f} first>6 step={ms['first_over']:5d} "
-              f"tail|m|={ms['tail_mean']:7.2f} | renderer in [{float(raw.min()):9.1f},{float(raw.max()):9.1f}] "
+              f"tail|m|={ms['tail_mean']:7.2f} unclamped={rms['max']:8.2f} warm-up={warm:6.2f} "
+              f"| renderer in [{float(raw.min()):9.1f},{float(raw.max()):9.1f}] "
               f"| frames mean={fs['mean']:.3f} std={fs['std']:.4f} flat={fs['flat']}/{fs['n']} "
               f"black={fs['black']} white={fs['white']}"
-              + ("  PINNED-AT-CLAMP (unclamped motion diverges)" if pinned else ""))
+              + suffix)
         return stable and not pinned
 
     # 1 the ORIGINAL adapter: the reference (must be stable and well rendered)
     bm = CausalMotionStudent(StudentConfig(**base_pack["cfg"]))
     bm.load_state_dict(base_pack["model"])
     bm = bm.to(dev).eval()
-    base_ok = run("BASE original adapter", free_run_base(bm, x), bm.denorm_motion)
+    b_pred = free_run_base(bm, x)
+    base_ok = run("BASE original adapter", b_pred, b_pred, bm.denorm_motion, 0.0, L)
 
     # 2 the emotion pack per label x guidance
     emo_ok, ran = True, False
@@ -125,28 +140,37 @@ def main() -> int:
         dflt = float((ep.get("defaults") or {}).get("cfg_scale", 1.5))
         cfgs = sorted({float(v) for v in a.cfg.split(",") if v.strip()} or {1.0, dflt, 2.0})
         clamp = float(ep.get("motion_clamp") or 0.0)
-        print(f"[diagnose] emotion pack step {ep.get('step')}, motion_clamp={clamp:g}, cfgs {cfgs}")
+        print(f"[diagnose] emotion pack step {ep.get('step')}, motion_clamp={clamp:g}, cfgs {cfgs} "
+              f"(first {L} warm-up outputs per run are discarded, as the runtime does)")
         for cfg in cfgs:
             for e in [NULL_IDX] + list(range(1, 6)):
                 tag = f"{EMOTION_NAMES.get(e, 'none')} cfg {cfg:g}"
-                emo_ok &= run(tag, free_run_emotion(model, x, e, cfg), model.denorm_motion, clamp)
+                pred = free_run_emotion(model, x, e, cfg)
+                raw = pred
+                vis_max = float(pred[L:].abs().max()) if L > 0 else float(pred.abs().max())
+                if clamp > 0 and vis_max >= clamp * 0.99:      # clamp engaged: measure the true raw run
+                    model.set_runtime(clamp=0.0)
+                    raw = free_run_emotion(model, x, e, cfg)
+                    model.set_runtime(clamp=clamp)
+                emo_ok &= run(tag, pred, raw, model.denorm_motion, clamp, L)
 
     print("\n[diagnose] summary")
     if not base_ok:
         print("  DIAGNOSIS: the ORIGINAL adapter is already unstable on this audio -- the problem "
               "is the base adapter / renderer / audio, NOT the emotion pack.")
     if ran:
-        unstable = [t for t, ms, fs, ok, pin in rows[1:] if not ok and not pin]
-        pinned = [t for t, ms, fs, ok, pin in rows[1:] if pin]
-        flat = [t for t, ms, fs, ok, pin in rows[1:] if fs["flat"] > fs["n"] // 2]
+        unstable = [t for t, ms, rms, fs, ok, pin in rows[1:] if not ok and not pin]
+        pinned = [(t, rms["max"]) for t, ms, rms, fs, ok, pin in rows[1:] if pin]
+        flat = [t for t, ms, rms, fs, ok, pin in rows[1:] if fs["flat"] > fs["n"] // 2]
         if unstable:
             print(f"  DIAGNOSIS: the emotion adapter's free-running motion runs away for "
-                  f"{unstable} (guidance feedback compounds). Do NOT stream this pack; retrain "
-                  f"with --target residual (it trains guidance feedback and selects by stability).")
+                  f"{unstable} (guidance feedback compounds). Do NOT stream this pack; retrain.")
         elif pinned:
-            print(f"  DIAGNOSIS: {pinned} are pinned at the motion clamp -- the unclamped motion "
-                  f"diverges, so these emotions are exaggerated / frozen at the limit. Frames still "
-                  f"render (no disappearance), but retrain for a clean pack. Do NOT stream as-is.")
+            worst_raw = max(r for _t, r in pinned)
+            print(f"  DIAGNOSIS: {[t for t, _r in pinned]} reach the motion clamp on runtime-visible "
+                  f"frames (worst unclamped max|m|={worst_raw:.2f}). Expressions are clipped at the "
+                  f"limit -- frames still render (no disappearance), but the pack is exaggerated: "
+                  f"lower the guidance or retrain. Do NOT stream as-is.")
         elif flat:
             print(f"  DIAGNOSIS: motion is in range but {flat} render flat frames -- the renderer "
                   f"cannot draw this motion (re-distil it with notebook 06).")

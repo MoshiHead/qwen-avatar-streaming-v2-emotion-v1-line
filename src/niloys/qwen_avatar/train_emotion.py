@@ -452,7 +452,7 @@ def evaluate(model, clips, args, pad, device, offsets_peak, max_clips=48, probe_
         means = {}
         for e in list(range(NUM_EMOTIONS)) + [NULL_IDX]:
             fr = free_run_ids(model, px, [e] * len(px), device, cfg=1.0)
-            means[e] = torch.stack([(f.reshape(-1, 32) * std + mean).mean(0) for f in fr])      # [P,32] raw
+            means[e] = torch.stack([(f[L:].reshape(-1, 32) * std + mean).mean(0) for f in fr])  # [P,32] raw
         table = {}
         coss, strs = [], []
         for e in range(1, NUM_EMOTIONS):
@@ -478,7 +478,13 @@ def evaluate(model, clips, args, pad, device, offsets_peak, max_clips=48, probe_
 def test_voice_eval(model, args, pad, device, offsets_peak, mimi):
     """Free-run the TEST voice (--test_wav: the streaming pipeline's voice, OOD for the dataset)
     with every emotion at cfg 1.0 / default / 2.0. This is the deployment-like check the dataset
-    probe cannot give: stability (no runaway), lip-sync preservation and the expression probe."""
+    probe cannot give: stability (no runaway), lip-sync preservation and the expression probe.
+
+    The student consumes audio step t and outputs the motion of step t-L; the runtime NEVER
+    displays the first L outputs (service DelayLine / run_clip discard them -- they are the
+    lookahead warm-up on a zero motion context). All metrics below therefore use the
+    runtime-visible steps [L:]; the warm-up maximum is reported separately as
+    ood_startup_motion (diagnostic only, never a gate)."""
     from qwen_avatar.emotion_preview import audio_features
     from qwen_avatar.features import load_audio, stack_context
     k, L = args.context, args.lookahead
@@ -486,9 +492,12 @@ def test_voice_eval(model, args, pad, device, offsets_peak, mimi):
     x = stack_context(feats.float(), k, torch.as_tensor(pad, device=device))
     std, mean = model.motion_std.cpu(), model.motion_mean.cpu()
     cfgs = sorted({1.0, float(args.default_cfg), 2.0})
-    null_fr, worst = {}, 0.0
+    null_fr, worst, startup = {}, 0.0, 0.0
     for cfg in cfgs:
         fr = free_run_ids(model, [x], [NULL_IDX], device, cfg=cfg)[0]
+        if L > 0:
+            startup = max(startup, float(fr[:L].abs().max()))
+        fr = fr[L:]                                                        # runtime-visible steps
         null_fr[cfg] = fr
         worst = max(worst, float(fr.abs().max()))
     lips, coss, strs = [], [], []
@@ -498,6 +507,9 @@ def test_voice_eval(model, args, pad, device, offsets_peak, mimi):
         vb = (vb - vb.mean(0)).flatten()
         for e in range(1, NUM_EMOTIONS):
             fr = free_run_ids(model, [x], [e], device, cfg=cfg)[0]
+            if L > 0:
+                startup = max(startup, float(fr[:L].abs().max()))
+            fr = fr[L:]                                                    # runtime-visible steps
             worst = max(worst, float(fr.abs().max()))
             a_ = fr.reshape(-1, 64)
             va = (a_[1:] - a_[:-1])
@@ -510,6 +522,7 @@ def test_voice_eval(model, args, pad, device, offsets_peak, mimi):
                 coss.append(float(F.cosine_similarity(d, off, dim=0)))
                 strs.append(float(d.norm() / off.norm().clamp_min(1e-8)))
     return {"ood_max_motion": worst,
+            "ood_startup_motion": startup,
             "ood_stable": bool(np.isfinite(worst) and worst < max(8.0, float(args.motion_clamp))),
             "ood_lipsync": float(np.mean(lips)),
             "ood_probe_cos": float(np.nanmean(coss)) if coss else float("nan"),
@@ -869,8 +882,10 @@ def main():
                 if args.save_every_eval:
                     (out / "packs").mkdir(exist_ok=True)
                     atomic_torch_save(pk, out / "packs" / f"step{step:06d}.pt")
-                if is_best:
+                if is_best and score > -1e8:          # a gate-failed pack is never "best"
                     atomic_torch_save(pk, out / "best.pt")
+                elif is_best:
+                    log(f"eval step {step}: still gate-failed (score {score:.2f}); best.pt not written yet")
                 if 0 < args.early_stop <= evals_since_best:
                     log(f"early stop: no {args.select_by} improvement for {evals_since_best} evaluations "
                         f"(best {best:.4f}); keeping the best checkpoint")
@@ -901,6 +916,9 @@ def main():
         atomic_write_text(out / "emotion_info.json", json.dumps(info, indent=1, default=str))
         log(f"done in {fmt_s(time.time() - t0)}: {out / 'emotion_adapter.pt'} ({src.name}, step {pk['step']}, "
             f"{args.select_by} {pk['eval'].get('score', float('nan')):.5f})")
+        if best <= -1e8:
+            log("WARNING: no checkpoint passed the stability gate -- emotion_adapter.pt is the LAST "
+                "pack, exported for diagnosis only. Do NOT stream it; check packs/ or retrain.")
         # final grids with the EXPORTED pack, through the runtime loader (LoRA merged)
         if args.test_wav and args.renderer and args.mimi and Path(args.test_wav).exists():
             try:

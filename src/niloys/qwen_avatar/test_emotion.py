@@ -308,16 +308,25 @@ def main():
             with torch.no_grad():
                 return torch.stack([tm.step_ids(x[t:t + 1], st, ids, cfg=cf) for t in range(x.shape[0])], 1)[0]
 
-        worst, lips, dsp = 0.0, [], {}
+        # The runtime NEVER displays the first L outputs (DelayLine / run_clip discard them:
+        # the lookahead warm-up on a zero motion context). Every metric below uses the
+        # runtime-visible steps [L:]; the warm-up maximum is printed for diagnosis only.
+        worst, lips, dsp, startup = 0.0, [], {}, 0.0
         with torch.no_grad():
             for cf in sorted({1.0, dcfg, 2.0}):        # cf, not cfg: cfg is the StudentConfig
-                nul = free(NULL_IDX, cf)
+                nul_full = free(NULL_IDX, cf)
+                if L > 0:
+                    startup = max(startup, float(nul_full[:L].abs().max()))
+                nul = nul_full[L:]
                 worst = max(worst, float(nul.abs().max()))
                 vb = nul.reshape(-1, 64)
                 vb = vb[1:] - vb[:-1]
                 vb = (vb - vb.mean(0)).flatten()
                 for e in range(1, 6):
-                    fr = free(e, cf)
+                    fr_full = free(e, cf)
+                    if L > 0:
+                        startup = max(startup, float(fr_full[:L].abs().max()))
+                    fr = fr_full[L:]
                     worst = max(worst, float(fr.abs().max()))
                     va = fr.reshape(-1, 64)
                     va = va[1:] - va[:-1]
@@ -325,8 +334,9 @@ def main():
                     lips.append(float((va * vb).sum() / (va.norm() * vb.norm()).clamp_min(1e-8)))
                     dsp[e] = dsp.get(e, 0.0) + float((fr.reshape(-1, 32).mean(0).cpu() -
                                                       nul.reshape(-1, 32).mean(0).cpu()).norm()) / 3.0
-        print(f"  [info] test voice: max|motion|={worst:.2f} (limit {lim:.1f}), "
-              f"lip-sync vel corr={_mean(lips):.3f}, displacements "
+        print(f"  [info] test voice (runtime-visible steps): max|motion|={worst:.2f} (limit {lim:.1f}), "
+              f"lip-sync vel corr={_mean(lips):.3f}, warm-up max|motion|={startup:.2f} (discarded by the "
+              f"runtime), displacements "
               + json.dumps({EMOTION_NAMES[e]: round(v, 1) for e, v in dsp.items()}))
         check("9a stable on the test voice (no runaway)", math.isfinite(worst) and worst < lim,
               f"max|motion|={worst:.2f}")
@@ -340,16 +350,19 @@ def main():
         # crutch -- a pack that only stays in range because of it is exaggerated / pinned and must
         # not be exported. (The open-loop design in QWEN_EMOTION_V3 is what makes this pass.)
         tm.set_runtime(clamp=0.0)
-        worst_raw = 0.0
+        worst_raw, startup_raw = 0.0, 0.0
         with torch.no_grad():
             for cf in sorted({1.0, dcfg, 2.0}):
                 for e in range(1, 6):
-                    fr = free(e, cf)
+                    fr_full = free(e, cf)
+                    if L > 0:
+                        startup_raw = max(startup_raw, float(fr_full[:L].abs().max()))
+                    fr = fr_full[L:]
                     worst_raw = max(worst_raw, float(fr.abs().max()))
         tm.set_runtime(clamp=float(ep.get("motion_clamp") or 0.0))
         check("9d stable WITHOUT the clamp (true stability)",
               math.isfinite(worst_raw) and worst_raw < 8.0,
-              f"unclamped max|motion|={worst_raw:.2f}")
+              f"unclamped max|motion|={worst_raw:.2f} (warm-up {startup_raw:.2f}, discarded)")
 
     # 10 residual target + checkpoint selection (CPU math, no training)
     try:

@@ -430,6 +430,9 @@ DEFAULT_CFG   = 1.5           # emotion guidance stored in the pack (runtime def
 MOTION_CLAMP  = 8.0           # runtime clamp on normalized motion stored in the pack (0 = off)
 SELECT_BY     = "stable_score"  # best checkpoint: test-voice probe gated by stability + lip-sync
                               # ("probe_cos" = ungated, "val_loss" = the old behaviour)
+RESELECT_PACKS = True         # after training: re-score every packs/stepNNNNNN.pt with the CURRENT
+                              # metrics and apply the winner (instant for freshly trained runs,
+                              # re-evaluates packs trained before a metrics fix; set False to skip)
 EARLY_STOP    = 8             # evaluations without score improvement (0 = train all STEPS)
 EVAL_EVERY    = 500
 GRID_EVERY    = 2000          # render a 2x3 emotion grid every N steps (0 = only at the end)
@@ -456,6 +459,7 @@ print("Configuration loaded. Next: run the helper cell.")
     "src/niloys/qwen_avatar/emotion.py", "src/niloys/qwen_avatar/emotion_data.py",
     "src/niloys/qwen_avatar/train_emotion.py", "src/niloys/qwen_avatar/emotion_preview.py",
     "src/niloys/qwen_avatar/test_emotion.py", "src/niloys/qwen_avatar/diagnose_emotion.py",
+    "src/niloys/qwen_avatar/reselect_emotion.py",
     "src/niloys/qwen_avatar/engine.py",
     "src/niloys/student/model.py", "tools/test_question.wav"]))),
 ("code", ENV_CELL),
@@ -594,12 +598,15 @@ if rc is not None:
 ## 9 · Evaluate the trained adapter (with the stability gate)
 The pack is loaded exactly like the service loads it (LoRA merged, CUDA graph). Then, in order:
 
-1. **Runtime test** (`test_emotion`): architecture + the stability gate on the TEST voice -- every emotion at
+1. **Re-select** (`qwen_avatar.reselect_emotion`): re-scores every per-evaluation pack with the current
+   metrics (the runtime discards the first L lookahead outputs; the metrics do too) and applies the winner.
+   Instant for a freshly trained run; re-evaluates packs trained before a metrics fix.
+2. **Runtime test** (`test_emotion`): architecture + the stability gate on the TEST voice -- every emotion at
    guidance 1.0 / default / 2.0 must free-run without a motion runaway and keep its lip-sync. A pack that
    fails here would break the video at runtime (frames disappear) and **must not be exported**.
-2. **Diagnose** (`diagnose_emotion`): the same free-runs plus what the renderer receives and produces
+3. **Diagnose** (`diagnose_emotion`): the same free-runs plus what the renderer receives and produces
    (flat / black / white frame counts), for the base adapter and every emotion.
-3. **2×3 grids** on the test audio at guidance 1.0 / 1.5 / 2.0. **Judge:** every panel speaks in sync;
+4. **2×3 grids** on the test audio at guidance 1.0 / 1.5 / 2.0. **Judge:** every panel speaks in sync;
    the labels differ visibly (brows, eyes, mouth corners); `none` (not shown) is the original avatar.
    If expressions are weak, use a higher `EMOTION_CFG` at runtime (or `EMOTION_OFFSET` 0.3-0.6) before retraining.
 '''),
@@ -609,6 +616,17 @@ RUN = WORK / "runs" / RUN_NAME
 PACK = RUN / "emotion_adapter.pt"
 if not PACK.exists():
     fail("No emotion_adapter.pt yet: finish Section 8.")
+if RESELECT_PACKS:
+    rc, out = psh(f'"$PY" -m qwen_avatar.reselect_emotion --base {shlex.quote(str(ADAPTER))} '
+                  f'--run {shlex.quote(str(RUN))} --test_wav {shlex.quote(str(TEST))} '
+                  f'--mimi "$W/mimi.safetensors" --device cuda --apply', check=False)
+    if rc == 0:
+        ok("Re-selection: the best pack by the current metrics is applied (see the table above).")
+    elif rc == 2:
+        warn("Re-selection: NO pack passed the stability gate -- the exported pack is the last one, "
+             "for diagnosis only. Do NOT stream it.")
+    else:
+        fail("qwen_avatar.reselect_emotion failed (see the output above).")
 _gate_ok = True
 rc, out = psh(f'"$PY" -m qwen_avatar.test_emotion --base {shlex.quote(str(ADAPTER))} '
               f'--emotion {shlex.quote(str(PACK))} --device cuda '
@@ -673,13 +691,18 @@ if UPLOAD_REPO:
         psh(up, keep_token=True, quiet=True)
         ok(f"Uploaded to https://huggingface.co/{UPLOAD_REPO} (private) as {dst.name}")
 if SMOKE_TEST:
-    ok("SMOKE TEST PASSED: data, training, runtime test, grids and export work on this pod.")
-    print(f"""
+    if _gate_ok:
+        ok("SMOKE TEST PASSED: data, training, runtime test, grids and export work on this pod.")
+        print(f"""
 Next:
   * optional: notebook 06 with SMOKE_TEST = True (it uses this smoke pack from {WORK})
   * then set SMOKE_TEST = False in Section 0 and run this notebook again for the real training.
     This smoke pack ({dst.name}) is trained for {STEPS} steps only: do not stream with it.
 """)
+    else:
+        warn("SMOKE TEST COMPLETED (data, training and export mechanics work), but the stability "
+             "gate did NOT pass: the exported pack is NOT streamable. Check the per-evaluation "
+             "packs with qwen_avatar.reselect_emotion / diagnose_emotion, or retrain.")
 else:
     print(f"""
 Next:

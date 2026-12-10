@@ -162,16 +162,22 @@ emotion row is open loop and an emotion error can never accumulate through the r
 broke the V1/V2 packs (the emotion row fed on its own output and diverged, e.g. happy/surprise pinned at the
 clamp). Training uses exactly that free-run base trajectory as the motion context (`EmotionLoss.base_context`),
 so train == runtime by construction. Free-running on the test voice is
-tested (`test_voice_eval`: stability, lip-sync, expression probe at cfg 1.0/default/2.0);
+tested (`test_voice_eval`: stability, lip-sync, expression probe at cfg 1.0/default/2.0) on the
+**runtime-visible steps only**: the student outputs step t-L for audio step t, so the first L
+lookahead outputs are a zero-context warm-up the service never displays (`DelayLine` / `run_clip`
+discard them); their maximum is logged as `ood_startup_motion` but never gates.
 `--select_by stable_score` (default) picks the best checkpoint by that probe gated on stability and lip-sync,
 a pack is saved at every evaluation (`runs/<run>/packs/stepNNNNNN.pt`), early stopping ends training when the
 score stops improving, and a motion clamp stored in the pack (`motion_clamp`) bounds the shown
 motion at runtime as the last safety net (CUDA-graph safe; `none` is still exactly the original adapter). `qwen_avatar.diagnose_emotion`
 traces adapter → guidance → renderer on the test voice (exit 2 = unstable pack; notebook 05 Section 9 refuses
-to export it). Old behaviour: `--target full --select_by val_loss`.
+to export it). `qwen_avatar.reselect_emotion` re-scores every per-evaluation pack with the current
+metrics and applies the winner — use it to fix the selection of a run trained before a metrics
+change without retraining. Old behaviour: `--target full --select_by val_loss`.
 
 * **Smoke test:** both 05 and 06 have `SMOKE_TEST = True` in Section 0. It runs the whole notebook on a small
-  subset (1500 steps in 05, ~30-40 min) into `WORK_DIR_smoke`, with no upload, and ends with *SMOKE TEST PASSED*. Then set it to `False`
+  subset (1500 steps in 05, ~30-40 min) into `WORK_DIR_smoke`, with no upload, and ends with *SMOKE TEST PASSED*
+  only when the stability gate passes; otherwise it warns that the exported pack is diagnosis-only. Then set it to `False`
   for the real run.
 * **05** (`qwen_avatar.emotion_data` → `train_emotion` → `test_emotion` → grids) needs the emotion
   dataset with audio (`wav/…` or the audio track of `videos_512/*.mp4`) and the motion labels;
