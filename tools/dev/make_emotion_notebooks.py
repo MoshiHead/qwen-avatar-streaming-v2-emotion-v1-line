@@ -472,6 +472,7 @@ print("Configuration loaded. Next: run the helper cell.")
     "src/niloys/qwen_avatar/train_emotion.py", "src/niloys/qwen_avatar/emotion_preview.py",
     "src/niloys/qwen_avatar/test_emotion.py", "src/niloys/qwen_avatar/diagnose_emotion.py",
     "src/niloys/qwen_avatar/reselect_emotion.py",
+    "src/niloys/qwen_avatar/inspect_emotion_dims.py",
     "src/niloys/qwen_avatar/engine.py",
     "src/niloys/student/model.py", "tools/test_question.wav"]))),
 ("code", ENV_CELL),
@@ -669,6 +670,12 @@ else:
     ok("Stability gate passed: raw motion within the renderer-safe range, lip-sync preserved.")
     info("Runtime clamp: the service applies the pack's motion clamp. If diagnose reports the clamp is "
          "CLIPPING the expression, run it with --emotion_clamp <recommended value> (0 = off).")
+# Which motion DIMENSIONS does the label move, and does this renderer draw them? This is the check to
+# run when the panels still look alike: the emotion can change many pixels with a low-amplitude,
+# whole-frame change (invisible as an expression) while a small change on the brows would be obvious.
+psh(f'"$PY" -m qwen_avatar.inspect_emotion_dims --base {shlex.quote(str(ADAPTER))} '
+    f'--emotion {shlex.quote(str(PACK))} --renderer "$W/renderer_narrow.pt" '
+    f'--mimi "$W/mimi.safetensors" --wav {shlex.quote(str(TEST))} --device cuda', quiet=False)
 EVAL_DIR = RUN / "final_grids"
 # quiet=False: each render prints its per-panel line with max|motion| / raw|max| / clipped=%,
 # which is the evidence for whether the clamp is cutting the expression.

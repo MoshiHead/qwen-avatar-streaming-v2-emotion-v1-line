@@ -184,7 +184,15 @@ happy/surprise/disgust by 30-55 %, which made the faces look weak). Section 9 th
 retraining via `--clamp` / `--no-clamp` on `emotion_preview` and `diagnose_emotion`, `--emotion_clamp` on the
 service, or `reselect_emotion --apply --apply_clamp N` to bake a new value into the exported pack. `qwen_avatar.diagnose_emotion`
 traces adapter → guidance → renderer on the test voice (exit 2 = unstable pack; notebook 05 Section 9 refuses
-to export it) and, when the clamp clips a raw-safe run, prints the recommended clamp. `qwen_avatar.reselect_emotion` re-scores every per-evaluation pack with the current
+to export it) and, when the clamp clips a raw-safe run, prints the recommended clamp. `qwen_avatar.inspect_emotion_dims` answers the question the pixel
+count cannot: whether the label moves the motion dimensions **this renderer draws**. It prints the
+displacement per label in raw units with its strongest dims, the cosine against the dataset offset,
+the per-dimension rendered response (amplitude the emotions actually use) and the spatial signature
+of each label's change (upper face / mid face / mouth-jaw vs "global head-scale-blur", which is what
+looks like the same face). Use it when the six panels still look alike: high overlap between the
+label's dims and the responsive dims means raise cfg/strength (or train with a larger expression
+weight); low overlap means the target itself is wrong for this avatar and the training target must
+emphasise the renderer-responsive dims. `qwen_avatar.reselect_emotion` re-scores every per-evaluation pack with the current
 metrics and applies the winner — use it to fix the selection of a run trained before a metrics
 change without retraining. Old behaviour: `--target full --select_by val_loss`.
 
