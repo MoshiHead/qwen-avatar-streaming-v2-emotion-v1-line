@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/prepare_emotion.sh -- extra assets for the EMOTION renderer training (notebooks/06):
+# scripts/prepare_emotion.sh -- extra assets for the EMOTION renderer training (notebooks/05a, 05c):
 #   weights/ref.jpeg          the avatar image            (niloy629/personaplex-parallel-depformer, sha256-checked)
 #   weights/blink_motion.pt   the 367-frame blink latents (same repo, sha256-checked)
 #   weights/renderer.ckpt     IMTalker's full renderer = the distillation TEACHER (cbsjtu01/IMTalker)

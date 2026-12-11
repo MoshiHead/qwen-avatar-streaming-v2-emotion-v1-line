@@ -191,7 +191,7 @@ def main() -> int:
 
         # Renderer response: how much the FACE actually changes between the original adapter and each
         # label at the same guidance. Motion in range + a nearly identical face here means the RENDERER
-        # does not draw the expression (notebook 06), NOT that the emotion adapter is wrong.
+        # does not draw the expression (notebooks 05a / 05c), NOT that the emotion adapter is wrong.
         print("\n[diagnose] renderer response vs the original adapter (same cfg): mean |dpixel| in 0-255 "
               "units and the share of pixels that change by more than 2/255")
         weak = []
@@ -214,7 +214,7 @@ def main() -> int:
         if weak:
             print(f"  RENDERER: the motion is in range but the rendered face barely moves for {weak}. The "
                   f"emotion adapter is therefore NOT the bottleneck -- the renderer is. Re-distil it on "
-                  f"emotional motion (notebook 06); meanwhile --offset 1 (or AVATAR_EMOTION_OFFSET=1) makes "
+                  f"emotional motion (notebooks 05a / 05c); meanwhile --offset 1 (or AVATAR_EMOTION_OFFSET=1) makes "
                   f"the same expression visible with the current renderer.")
 
     print("\n[diagnose] summary")
@@ -255,7 +255,7 @@ def main() -> int:
                       f"Do NOT stream as-is; retrain or lower the guidance.")
         elif flat:
             print(f"  DIAGNOSIS: motion is in range but {flat} render flat frames -- the renderer "
-                  f"cannot draw this motion (re-distil it with notebook 06).")
+                  f"cannot draw this motion (re-distil it with notebooks 05a / 05c).")
         else:
             print("  DIAGNOSIS: every run is stable and rendered -- the pack is safe to stream.")
     return 0 if (base_ok and emo_ok) else 2

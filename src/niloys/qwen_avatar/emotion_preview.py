@@ -26,7 +26,7 @@ if _NILOYS not in sys.path:
     sys.path.insert(0, _NILOYS)
 
 from qwen_avatar.emotion import (EMOTION_NAMES, NULL_IDX, emotion_index, emotion_name,  # noqa: E402
-                                 load_emotion_student, offset_table)
+                                 load_emotion_student, offset_table, eased_offset)
 from qwen_avatar.features import STEP, encode_clips, load_audio, load_mimi_encoder, stack_context  # noqa: E402
 
 GRID_EMOTIONS = [0, 1, 2, 3, 4, 5]
@@ -40,6 +40,8 @@ def load_renderer(path, device):
     D = D.to(device).float().eval()
     for p in D.parameters():
         p.requires_grad_(False)
+    g = (pack.get("emotion_renderer") or {}).get("range_guard")      # QWEN_EMOTION_V4: the runtime applies it too
+    D.range_guard = tuple(torch.tensor(x, dtype=torch.float32, device=device) for x in g) if g else None
     return D, pack
 
 
@@ -79,11 +81,13 @@ def motions_for_feats(model, feats: torch.Tensor, k: int, L: int, pad, emotions,
     outs = []
     for t in range(x.shape[0]):
         outs.append(model.step_ids(x[t:t + 1].expand(E, -1), st, ids, cfg=cfg, strength=strength))
-    pred = torch.stack(outs, 1)[:, L:]                                   # [E, n, 2, 32] normalized
-    pred = apply_gain(pred, gain)
+    # The live sampler's running-mean gain starts at the FIRST step (the L warm-up steps included) and
+    # the first L outputs are dropped afterwards, so do the same here: gain over the whole run, then [L:].
+    pred = apply_gain(torch.stack(outs, 1), gain)[:, L:]                 # [E, n, 2, 32] normalized
     raw = model.denorm_motion(pred).reshape(E, -1, 32)
     if offset and offsets is not None:
-        raw = raw + float(offset) * offsets.to(device)[ids].unsqueeze(1)
+        tgt = float(offset) * offsets.to(device)[ids]                      # [E,32]
+        raw = raw + eased_offset(tgt, raw.shape[1] // 2)[:, :raw.shape[1]].to(raw.dtype)
     return raw
 
 
@@ -94,6 +98,9 @@ def render_motion(D, motion: torch.Tensor, start: int = 0, chunk: int = 32) -> t
     out = []
     for i in range(0, motion.shape[0], chunk):
         m = motion[i:i + chunk].to(next(D.parameters()).device, torch.float32)
+        g = getattr(D, "range_guard", None)
+        if g is not None:
+            m = torch.max(torch.min(m, g[1]), g[0])
         if blink > 0:
             ph = (torch.arange(m.shape[0], device=m.device) + start + i) % blink
             out.append(D(m, ph).float().cpu())
@@ -200,7 +207,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True, help="base Qwen audio adapter (final.pt)")
     ap.add_argument("--emotion", required=True, help="emotion adapter pack (emotion_adapter.pt)")
-    ap.add_argument("--renderer", required=True, help="distilled renderer (renderer_narrow.pt / renderer_emotion.pt)")
+    ap.add_argument("--renderer", required=True, help="distilled renderer (renderer_narrow.pt / renderer_early.pt / renderer_emotion_final.pt)")
     ap.add_argument("--mimi", required=True)
     ap.add_argument("--wav", required=True, action="append")
     ap.add_argument("--out", default="emotion_grid.mp4", help="file (one wav) or directory")

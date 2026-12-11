@@ -26,7 +26,10 @@ Emotion (optional; notebooks 05 + 06, loaded by engine/service with --emotion_pa
     train_emotion.py            emotion LoRA training (PersonaPlex EMOTION_V5 recipe, mapped to the adapter)
     test_emotion.py             equivalence / CUDA-graph / live-switch checks of an emotion pack
     emotion_preview.py          neutral|happy|... comparison grids
-    train_emotion_renderer.py   DistilledRenderer re-distilled on emotional motion (-> renderer_emotion.pt)
+    train_emotion_renderer.py   gated narrow-renderer distillation, --stage early|final (-> renderer_early.pt | renderer_emotion_final.pt)
+  renderer_gate.py          expression-transfer / visibility / flicker / identity metrics + gate logic (numpy)
+  renderer_teacher_check.py stage A gate: does the full (fine-tuned) IMTRenderer draw the emotions?
+  renderer_videos.py        six-emotion comparison videos (teacher | original narrow | final) + video gate
 
 Automatic emotion (optional; notebooks 07 + 08, loaded by the service with --emotion_predictor):
     emotion_text.py             torch-free: labels, Aiden's clause segmentation (== live_session), model

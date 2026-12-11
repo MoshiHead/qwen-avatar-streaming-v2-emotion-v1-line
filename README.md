@@ -35,9 +35,11 @@ training data (offline only)
    it installs and downloads what is missing (skipped on later runs on the same volume), starts the
    avatar service and Aiden at the same time, and prints the link to a page that shows **only the
    avatar** with **Start / Stop / Reconnect**. No tests or previews (use notebook 03 for diagnosis).
-7. **Emotion (optional):** **`notebooks/05_train_emotion_lora.ipynb`** → `emotion_adapter_<run>.pt`,
-   then **`notebooks/06_train_emotion_renderer.ipynb`** → `renderer_emotion.pt`, then notebook 04
-   with `USE_EMOTION = True`. See [Emotion](#emotion) below.
+7. **Emotion (optional), three gated notebooks in this order:** **`05a_emotion_data_and_renderer.ipynb`**
+   (data → full-renderer fine-tune = teacher + gate → early narrow renderer + gate), **`05b_train_emotion_lora.ipynb`**
+   (12 000-step LoRA, no early stopping → `emotion_adapter_<run>.pt`), **`05c_final_emotion_renderer.ipynb`**
+   (final narrow renderer on the real LoRA output + gate, six-emotion comparison videos + gate →
+   `renderer_emotion_final.pt`), then notebook 04 with `USE_EMOTION = True`. See [Emotion](#emotion) below.
 8. **Automatic emotion (optional):** **`notebooks/07_emotion_predictor_dataset.ipynb`** → dataset,
    **`notebooks/08_train_emotion_predictor.ipynb`** → `emotion_predictor_<run>.pt`, then notebook 04 with
    `USE_EMOTION = True` and `USE_EMOTION_PREDICTOR = True`: the avatar's emotion follows what Aiden says.
@@ -66,8 +68,9 @@ notebooks/01_generate_dataset.ipynb   dataset generation (RunPod)
 notebooks/02_train_adapter.ipynb      adapter training + verification (RunPod)
 notebooks/03_stream_avatar_assistant.ipynb  Aiden voice assistant + avatar, live, with all checks (RunPod)
 notebooks/04_stream_fast.ipynb        Aiden + avatar, start only (avatar-only page, Start/Stop/Reconnect)
-notebooks/05_train_emotion_lora.ipynb      emotion LoRA adapter for the motion adapter (RunPod)
-notebooks/06_train_emotion_renderer.ipynb  renderer fine-tune + re-distillation for emotional motion (RunPod)
+notebooks/05a_emotion_data_and_renderer.ipynb  emotion data, stage A (full-renderer fine-tune) + gate, stage B1 (early narrow renderer) + gate (RunPod)
+notebooks/05b_train_emotion_lora.ipynb         emotion LoRA, 12 000 steps, early stopping off, evaluated with the B1 renderer (RunPod)
+notebooks/05c_final_emotion_renderer.ipynb     stage B2 (final narrow renderer) + gate, six-emotion comparison videos + gate, export (RunPod)
 notebooks/07_emotion_predictor_dataset.ipynb  text emotion predictor: dataset generation with Qwen3 (RunPod, 1-4 GPUs)
 notebooks/08_train_emotion_predictor.ipynb    text emotion predictor: training + evaluation + export (RunPod, 1-4 GPUs)
 scripts/
@@ -183,7 +186,7 @@ happy/surprise/disgust by 30-55 %, which made the faces look weak). Section 9 th
 `PREVIEW_CLAMP = 0` and the notebook default is `MOTION_CLAMP = 16`; an existing pack can be loosened without
 retraining via `--clamp` / `--no-clamp` on `emotion_preview` and `diagnose_emotion`, `--emotion_clamp` on the
 service, or `reselect_emotion --apply --apply_clamp N` to bake a new value into the exported pack. `qwen_avatar.diagnose_emotion`
-traces adapter → guidance → renderer on the test voice (exit 2 = unstable pack; notebook 05 Section 9 refuses
+traces adapter → guidance → renderer on the test voice (exit 2 = unstable pack; notebook 05b Section 9 refuses
 to export it) and, when the clamp clips a raw-safe run, prints the recommended clamp. `qwen_avatar.inspect_emotion_dims` answers the question the pixel
 count cannot: whether the label moves the motion dimensions **this renderer draws**. It prints the
 displacement per label in raw units with its strongest dims, the cosine against the dataset offset,
@@ -196,19 +199,69 @@ emphasise the renderer-responsive dims. `qwen_avatar.reselect_emotion` re-scores
 metrics and applies the winner — use it to fix the selection of a run trained before a metrics
 change without retraining. Old behaviour: `--target full --select_by val_loss`.
 
-* **Smoke test:** both 05 and 06 have `SMOKE_TEST = True` in Section 0. It runs the whole notebook on a small
-  subset (1500 steps in 05, ~30-40 min) into `WORK_DIR_smoke`, with no upload, and ends with *SMOKE TEST PASSED*
-  only when the stability gate passes; otherwise it warns that the exported pack is diagnosis-only. Then set it to `False`
-  for the real run.
-* **05** (`qwen_avatar.emotion_data` → `train_emotion` → `test_emotion` → grids) needs the emotion
-  dataset with audio (`wav/…` or the audio track of `videos_512/*.mp4`) and the motion labels;
-  output `WORK_DIR/export/emotion_adapter_<run>.pt` (+ optional HF upload).
-* **06** (`scripts/prepare_emotion.sh`, `imtalker/renderer/train_renderer_avatar.py`,
-  `qwen_avatar.train_emotion_renderer`) → `renderer_emotion.pt`, same format as `renderer_narrow.pt`.
+### The four-stage pipeline (QWEN_EMOTION_V4): 05a → 05b → 05c
+
+The dataset contains **one avatar identity**; `weights/ref.jpeg` is that avatar and is the reference of the teacher
+and of both narrow renderers. The motion encoder of the full IMTRenderer stays **frozen** in every stage, so all
+motion latents, the expression offsets and the LoRA remain valid whatever the renderer stages do.
+
+| stage | notebook | what | gate (must pass before the next step) |
+|---|---|---|---|
+| **A** | 05a | fine-tune the **full IMTRenderer** on the avatar's real emotional frames (the PersonaPlex recipe, unchanged: `adapt → latent_token_decoder → decode`, motion + appearance encoders frozen, L1 + 10·VGG + 100·face-VGG with brows/forehead, GAN 0.1, lr 2e-5 cosine, EMA 0.999, 30k steps) | `renderer_teacher_check` → `renderer_ft/teacher_gate.json`: brows/forehead error of sad / angry / disgust down ≥ 15 %, eyes / mouth / full not worse by > 5 %; the **real** expression change (real neutral → real emotional frame) reproduced in brows / eyes / mouth; each expression offset on `ref.jpeg` visible and localized in the face; identity (`ref.jpeg` reconstruction) not worse |
+| **B1** | 05a | **early narrow distill**: `renderer_narrow.pt` → `renderer_early.pt` from the stage A teacher; needs no LoRA | `renderer_early/gate.json` (below) |
+| **LoRA** | 05b | emotion LoRA, **all 12 000 steps, `EARLY_STOP = 0`**, `RETARGET = mean`; every evaluation keeps a pack, `reselect_emotion` picks the best; judged through the B1 renderer | `test_emotion` + `diagnose_emotion` stability gate |
+| **B2** | 05c | **final narrow distill** on the **real LoRA output** (+ real clips, original-adapter talking motion, transitions, strength variation) starting from B1 → `renderer_emotion_final.pt` | `renderer_final/gate.json`, then `videos/video_gate.json` |
+
+**Motion bank of B1 / B2** (raw avatar motion, 25 fps): real retargeted emotion clips (natural onsets / offsets; random
+strength 0.6-1.3 around the avatar's neutral mean) · the original adapter's talking motion (keeps neutral quality) ·
+smoothstep crossfades neutral ↔ emotion of 0.3-1.5 s · only a small share of synthetic eased peak offsets · (B2)
+the real LoRA output for all five emotions at guidance 1-3 through the exact runtime path (guidance → clamp → motion
+gain → denorm → eased display offset), verified equal to the real service sampler by `tools/dev/test_renderer_bank_cpu.py`.
+
+**Motion representation / identity.** The narrow renderer takes **raw** avatar motion (`DistilledRenderer.forward`
+normalises internally with its own `motion_mean / motion_std`). Both distillations copy `motion_mean / motion_std /
+base_frame` from `renderer_narrow.pt` and **freeze** them; the trainer refuses an `--init` / resume whose buffers differ
+and re-asserts them at every evaluation. An **identity anchor** (the motion of `ref.jpeg` must draw `ref.jpeg`) and the
+talking-motion share keep the avatar and the neutral talking quality; the gate compares both with the original renderer.
+A **range guard** (the raw motion range of the bank, +10 %) is stored in the renderer pack and applied by the engine and
+the previews before the renderer, so it never sees a motion outside its training range (the suspected cause of the
+happy / surprise flicker). Renderers without it (older ones) run unguarded as before.
+
+**Loss.** L1 + 10·VGG + 100·face-VGG + 5·face-L1 (face = eyes + mouth + 1.5 × brows/forehead from `ref.jpeg` landmarks) +
+a **temporal-pair loss**: for consecutive frames the student's frame-to-frame change must equal the teacher's. It
+compares changes with changes, so natural expressive movement is reproduced (it is not damped) and only extra
+student-only flicker is penalised; the gate's *energy* check (student / teacher frame-to-frame energy within 0.8-1.2)
+proves it does not suppress movement.
+
+**Gates** (`qwen_avatar.renderer_gate`; thresholds in `DEFAULT_THRESHOLDS`): per emotion and region (brows, eyes,
+mouth) *transfer* (the student's change relative to the teacher's, 0.7-1.6) and *shape* (cosine ≥ 0.7); teacher
+visibility; neutral-talking PSNR and the identity anchor vs the original renderer; frame-to-frame *spike*, *jerk*
+(flicker) and *energy* ratios student / teacher. A stage that fails writes **no renderer file**, exits with code 3 and
+prints the failing checks with the actual cause (`gate.json`); the next stage and the next notebook refuse to start
+behind it. Pod-side smoke runs (`SMOKE_TEST = True`) only print gate results.
+
+**Final deliverable.** `05c` renders every emotion with the **same audio and the same motion** through the teacher, the
+original narrow renderer and the final narrow renderer: `videos/<clip>_<emotion>_teacher_original_final.mp4` (three
+panels), contact sheets, and the numeric gate on exactly those frames.
+
+**Resume.** Stage A resumes from `checkpoints/last.pt`; B1 / B2 from `latest_state.pt` (model, EMA, optimiser, RNG,
+step, bank hash — a changed bank refuses to resume); the LoRA from its own checkpoint; one pack per evaluation
+(`packs/`), `eval_history.json`, `baseline.json`, `gate.json` are kept for every stage.
+
+**Tests that need no GPU** (`python tools/dev/<file>`): `test_renderer_gate.py` (metric math),
+`test_renderer_train_cpu.py` (sampler, temporal loss, evaluator, prerequisites), `test_renderer_bank_cpu.py` (bank ==
+the live runtime path), `test_renderer_main_cpu.py` (whole `main()` incl. gating, exit codes, resume),
+`check_notebooks.py` (the three notebooks: syntax, names, flags, cross-notebook paths and requirements).
+
+* **Smoke test:** 05a / 05b / 05c each have `SMOKE_TEST = True` in Section 0 (tiny data, a few hundred steps, outputs in
+  `WORK_DIR_smoke`, no upload; gates only print). Run them in order, then set it back to `False` for the real run.
+* **05a** needs the emotion dataset with audio (`wav/…` or the audio track of `videos_512/*.mp4`), the motion labels
+  and the `videos_512/` frames; **05b** output `export/emotion_adapter_<run>.pt`; **05c** output
+  `export/renderer_emotion_final.pt` (+ gate reports, videos, optional HF upload).
 * **04** with `USE_EMOTION = True` (paths or HF repo/file for both) starts the service with:
 
 ```bash
-AVATAR_RENDERER=/path/renderer_emotion.pt AVATAR_EMOTION_PACK=/path/emotion_adapter.pt \
+AVATAR_RENDERER=/path/renderer_emotion_final.pt AVATAR_EMOTION_PACK=/path/emotion_adapter.pt \
 AVATAR_EMOTION=happy AVATAR_EMOTION_CFG=1.5 AVATAR_EMOTION_STRENGTH=1.0 bash scripts/serve.sh
 ```
 
@@ -256,7 +309,7 @@ the same function in training and at runtime).
   Barge-in / new session drop pending decisions. A failing predictor never affects audio or lip-sync.
 
 ```bash
-AVATAR_EMOTION_PACK=/path/emotion_adapter.pt AVATAR_RENDERER=/path/renderer_emotion.pt \
+AVATAR_EMOTION_PACK=/path/emotion_adapter.pt AVATAR_RENDERER=/path/renderer_emotion_final.pt \
 AVATAR_EMOTION_PREDICTOR=/path/emotion_predictor.pt bash scripts/serve.sh
 # optional: AVATAR_EMOTION_AUTO=0|1  AVATAR_EMOTION_AUTO_MIN_CONF  AVATAR_EMOTION_AUTO_SWITCH_CONF
 #           AVATAR_EMOTION_AUTO_MARGIN  AVATAR_EMOTION_AUTO_REST_S=2.5  AVATAR_EMOTION_AUTO_NEUTRAL=neutral|none

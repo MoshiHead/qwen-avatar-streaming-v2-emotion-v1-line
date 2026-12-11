@@ -549,7 +549,7 @@ def load_emotion_pack(path) -> dict:
     pack = torch.load(str(path), map_location="cpu", weights_only=False)
     if pack.get("type") != PACK_TYPE:
         raise SystemExit(f"{path} is not a Qwen emotion adapter pack (type={pack.get('type')!r}); "
-                         "train it with notebooks/05_train_emotion_lora.ipynb")
+                         "train it with notebooks/05b_train_emotion_lora.ipynb")
     return pack
 
 
@@ -616,6 +616,22 @@ def offset_table(model_or_pack, kind: str = "peak", gains=None) -> torch.Tensor:
         g[: len(gains)] = torch.as_tensor(list(gains), dtype=torch.float32)
         t = t * g[:, None]
     return t
+
+
+OFFSET_EASE = 0.15          # per 80 ms step (time constant ~0.5 s); the engine uses the same value
+
+
+def eased_offset(target: torch.Tensor, n_steps: int, alpha: float = OFFSET_EASE) -> torch.Tensor:
+    """target [E,32] -> [E, 2*n_steps, 32]: the display offset as the live engine shows it, easing in from
+    zero (cur <- (1-alpha)*cur + alpha*target once per 80 ms step, 2 frames per step). Previews use this
+    so what they show is what streams: no pop at the start of a clip."""
+    t = target.float()
+    cur = torch.zeros_like(t)
+    out = []
+    for _ in range(int(n_steps)):
+        cur = cur * (1.0 - alpha) + t * alpha
+        out.append(cur)
+    return torch.stack(out, 1).repeat_interleave(2, dim=1)
 
 
 def config_dict(cfg) -> dict:

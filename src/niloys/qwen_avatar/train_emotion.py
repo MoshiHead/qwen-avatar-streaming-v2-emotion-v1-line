@@ -592,7 +592,7 @@ def pack_from(model, ema, args, base_pack, index, step, ev, data: Path, voice_bi
                            "targets": sorted({n for n, mm in model.named_modules() if isinstance(mm, LoRALinear)})},
                      step=step, ev=ev,
                      defaults={"emotion": args.default_emotion, "cfg_scale": args.default_cfg,
-                               "strength": 1.0, "offset": 0.0},
+                               "strength": 1.0, "offset": float(args.default_offset)},
                      offsets=index.get("offsets"), retarget={k: v for k, v in index.get("retarget", {}).items()
                                                              if k not in ("speakers",)},
                      data=str(data), args=vars(args), motion_clamp=args.motion_clamp,
@@ -645,7 +645,10 @@ def main():
                     help="runtime clamp on normalized motion stored in the pack (0 = off)")
     ap.add_argument("--select_by", default="stable_score", choices=["stable_score", "probe_cos", "val_loss"],
                     help="best-checkpoint score (stable_score gates on OOD stability + lip-sync)")
-    ap.add_argument("--early_stop", type=int, default=8, help="evals without score improvement (0 = off)")
+    ap.add_argument("--early_stop", type=int, default=0,
+                    help="evals without score improvement before stopping (0 = off: train all --steps; a pack is saved at every eval and the best is selected afterwards)")
+    ap.add_argument("--default_offset", type=float, default=1.0,
+                    help="additive data-driven peak-offset strength stored as the pack default (0 = off)")
     ap.add_argument("--no_save_every_eval", dest="save_every_eval", action="store_false",
                     help="do not keep packs/stepNNNNNN.pt of every evaluation")
     ap.set_defaults(save_every_eval=True)

@@ -81,6 +81,10 @@ def main() -> int:
     ap.add_argument("--mimi", required=True)
     ap.add_argument("--wav", required=True)
     ap.add_argument("--cfg", type=float, default=0.0, help="emotion guidance (0 = the pack's default)")
+    ap.add_argument("--cfgs", default="",
+                    help="extra guidance values (comma list) for the rendered-change table: use it to see "
+                         "whether a bigger amplitude turns the change into a facial feature or just a "
+                         "stronger global warp")
     ap.add_argument("--top", type=int, default=6, help="how many dimensions to show per list")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
@@ -130,6 +134,30 @@ def main() -> int:
     print(f"[inspect] the {a.top} dims with the largest natural spread (motion_std = how much this "
           f"avatar moves them at all): " + "  ".join(f"#{int(i)} {float(std[i]):.2f}" for i in top_std))
 
+    # ---- 2b. is the label's displacement a DISTINCT direction, or just "more" of the motion the
+    # avatar already makes? PCA of the neutral (original-adapter) motion: PC1..PC3 carry the
+    # head / jaw / articulation variance. A label whose displacement lies INSIDE that span is not a
+    # separate expression direction -- it is more of the same motion, which no renderer can turn
+    # into a brow raise. A label with a large residual OUTSIDE the span is a genuinely new direction.
+    nm = none[vis].reshape(-1, 32).float()
+    nm = nm - nm.mean(0, keepdim=True)
+    _u, _s, _vh = torch.linalg.svd(nm, full_matrices=False)
+    share = (_s ** 2) / (_s ** 2).sum()
+    pcs = _vh[:3]                                   # [3,32] in NORMALIZED motion space
+    print(f"\n[inspect] how much of the avatar's own motion the top PCs explain: PC1 {float(share[0])*100:.0f}% "
+          f"PC2 {float(share[1])*100:.0f}% PC3 {float(share[2])*100:.0f}% "
+          f"(top-3 {float(share[:3].sum())*100:.0f}% of all variance)")
+    print(f"[inspect] {'emotion':10s} {'cos PC1':>8} {'cos PC2':>8} {'cos PC3':>8} {'inside top-3':>13}  meaning")
+    for e in preds:
+        dv = dn[e]
+        u = dv / dv.norm().clamp_min(1e-8)
+        cs = pcs @ u
+        inside = float((pcs.T @ cs).norm())
+        meaning = ("more of the SAME motion" if inside > 0.75 else
+                   ("partly new" if inside > 0.45 else "a DISTINCT direction"))
+        print(f"[inspect] {EMOTION_NAMES[e]:10s} {float(cs[0]):+8.2f} {float(cs[1]):+8.2f} {float(cs[2]):+8.2f} "
+              f"{inside:13.2f}  {meaning}")
+
     # ---- 3. how the renderer responds to each dimension, at the amplitude the emotions use
     raw_base = model.denorm_motion(none[vis].reshape(-1, 32)).float()
     n_frames = raw_base.shape[0]
@@ -168,23 +196,32 @@ def main() -> int:
               "dims -- only a bigger amplitude or a re-distilled renderer changes how visible it is.")
         print("[inspect] A narrow renderer distilled on NON-emotional motion was never trained on these "
               "displacements; mapping them to a faint whole-frame change is what a mean-regressing "
-              "student does. notebook 06 (stage A avatar fine-tune + stage B distil on emotional "
+              "student does. notebooks 05a / 05c (stage A avatar fine-tune + stage B distil on emotional "
               "motion) is the fix for that, and the emotion adapter does not need retraining.")
 
-    # ---- 5. per-label rendered change, with its spatial signature
-    print(f"\n[inspect] rendered change per label vs the original (probe frames, 0-255 units)")
-    print(f"[inspect] {'emotion':10s} {'mean':>6} {'p50':>6} {'p95':>6} {'max':>6} {'>8/255':>7} "
-          f"{'cy':>5} {'spread':>7}  where")
-    for e in preds:
-        raw_e = model.denorm_motion(preds[e][vis].reshape(-1, 32)).float()
-        fr = render_motion(D, raw_e[idx])
-        d = (fr - base_fr).abs().mean(1)
-        mean, q95, mx, cy, cx, vy = spatial(d)
-        v = (d * 255.0).flatten()
-        p50 = float(torch.quantile(v[::7], 0.50))
-        strong = float((v > 8.0).float().mean()) * 100.0
-        print(f"[inspect] {EMOTION_NAMES[e]:10s} {mean:6.2f} {p50:6.2f} {q95:6.1f} {mx:6.1f} "
-              f"{strong:6.2f}% {cy:5.2f} {vy:7.2f}  {where(cy, vy)}")
+    # ---- 5. per-label rendered change, with its spatial signature (for the analysis cfg and any --cfgs)
+    extra = [float(v) for v in str(a.cfgs).split(",") if str(v).strip()]
+    for cc in [cfg_used] + [c for c in extra if abs(c - cfg_used) > 1e-9]:
+        preds_c = preds if cc == cfg_used else {e: free_run(model, x, e, cc) for e in range(1, 6)}
+        print(f"\n[inspect] rendered change per label vs the original at cfg {cc:g} "
+              f"(probe frames, 0-255 units)")
+        print(f"[inspect] {'emotion':10s} {'mean':>6} {'p50':>6} {'p95':>6} {'max':>6} {'>8/255':>7} "
+              f"{'cy':>5} {'spread':>7}  where")
+        for e in preds_c:
+            raw_e = model.denorm_motion(preds_c[e][vis].reshape(-1, 32)).float()
+            fr = render_motion(D, raw_e[idx])
+            d = (fr - base_fr).abs().mean(1)
+            mean, q95, mx, cy, cx, vy = spatial(d)
+            v = (d * 255.0).flatten()
+            p50 = float(torch.quantile(v[::7], 0.50))
+            strong = float((v > 8.0).float().mean()) * 100.0
+            print(f"[inspect] {EMOTION_NAMES[e]:10s} {mean:6.2f} {p50:6.2f} {q95:6.1f} {mx:6.1f} "
+                  f"{strong:6.2f}% {cy:5.2f} {vy:7.2f}  {where(cy, vy)}")
+        if cc == cfg_used:
+            print("[inspect] Compare the rows across cfg values: if `spread` falls and `where` becomes")
+            print("[inspect] mouth/jaw or upper face as the amplitude grows, the renderer DOES localise the")
+            print("[inspect] expression and amplitude is the lever. If `spread` stays ~0.2+ and `where`")
+            print("[inspect] stays 'global' while p95 grows, it is only a stronger whole-frame warp.")
 
     print("\n[inspect] HOW TO READ THIS")
     print("  cos(data) ~1   : the label moves the dims the dataset's expression moves (motion is right)")

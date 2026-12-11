@@ -142,7 +142,10 @@ def main():
     ap.add_argument("--base", required=True, help="base Qwen audio adapter (final.pt): avatar stats + feature spec")
     ap.add_argument("--mimi", required=True, help="weights/mimi.safetensors (the adapter's Mimi)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--retarget", default="std", choices=["std", "mean", "none"])
+    ap.add_argument("--retarget", default="mean", choices=["std", "mean", "none"],
+                    help="mean (default, as the PersonaPlex reference): avatar_mean + (m - speaker neutral mean), "
+                         "expression displacement kept unscaled. std rescales every dim by avatar_std/speaker_std, "
+                         "which shrinks brow/eye dims and inflates pose dims")
     ap.add_argument("--retarget_clamp", type=float, nargs=2, default=(0.5, 2.0))
     ap.add_argument("--n_aug", type=int, default=-1,
                     help="random augmentation variants; -1 = the base adapter's variants")
@@ -233,6 +236,21 @@ def main():
         log(f"no speaker ids in the file names: a single face actor is assumed, so the GLOBAL "
             f"neutral statistics ({stats['global'][2]} neutral frames) are the per-speaker ones; "
             f"retarget={a.retarget}")
+
+    # Size of the retarget shift (avatar mean - the dataset's neutral mean), per dim in avatar-std units. A
+    # small shift = the dataset's neutral face and the avatar's neutral live in the same motion space, so
+    # the teacher renderer (trained on raw dataset latents) and the student (fed avatar-space motion)
+    # see the same kind of motion. A large shift means the two spaces differ a lot: logged, never hidden.
+    _g_mu = stats["global"][0].float()
+    _shift = (av_mean - _g_mu).abs() / av_std.clamp_min(1e-4)
+    shift_info = {"rms_std_units": float(_shift.pow(2).mean().sqrt()), "max_std_units": float(_shift.max()),
+                  "norm": float((av_mean - _g_mu).norm())}
+    log(f"retarget shift (avatar mean - dataset neutral mean): norm {shift_info['norm']:.2f}, per-dim RMS "
+        f"{shift_info['rms_std_units']:.2f} avatar-std, max {shift_info['max_std_units']:.2f} avatar-std")
+    if shift_info["rms_std_units"] > 1.0:
+        log("WARNING: the dataset's neutral face is far from the avatar's own neutral motion (> 1 avatar-std RMS). "
+            "The expression offsets are still exact (differences), but check that the dataset frames really show "
+            "THIS avatar before trusting the renderer stages.")
 
     # ---- pass 2: audio, alignment, retarget, features
     spec = {"variants": variants, "feat_dim": FEAT_DIM, "mimi_sha256": mimi_sha, "mimi": str(a.mimi),
@@ -340,7 +358,7 @@ def main():
     index = {
         "format": FORMAT_VERSION, "dataset": str(root), "created": time.strftime("%Y-%m-%d %H:%M:%S"),
         "spec": spec, "base": {"path": str(a.base), "sha256": file_sha256(a.base), "step": base.get("step")},
-        "retarget": {"mode": a.retarget, "clamp": list(a.retarget_clamp),
+        "retarget": {"mode": a.retarget, "clamp": list(a.retarget_clamp), "shift": shift_info,
                      "avatar_mean": av_mean.tolist(), "avatar_std": av_std.tolist(),
                      "speakers": {k: {"mean": v[0].tolist(), "std": v[1].tolist(), "frames": v[2]}
                                   for k, v in stats["speakers"].items()},

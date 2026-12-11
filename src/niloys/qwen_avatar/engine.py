@@ -115,6 +115,7 @@ class AudioMotionEngine:
         self.ctx = ContextStack(self.k, torch.tensor(af["pad"], dtype=torch.float32, device=self.device))
         self.D = t19.load_distilled_renderer(renderer_path, self.device)
         self.r_dtype = next(self.D.parameters()).dtype
+        self.guard = self._load_guard(renderer_path)
         self.blink_len = int(getattr(self.D.cfg, "blink_len", 0) or 0)
         self.render_cursor = 0
         self.timing = {"feat_student_ms": 0.0, "render_ms": 0.0}
@@ -124,6 +125,19 @@ class AudioMotionEngine:
               f"emotion={self.emotion_info() if self.emotion_pack else 'off'}", flush=True)
         if warmup:
             self.warmup()
+
+    def _load_guard(self, renderer_path):
+        """QWEN_EMOTION_V4 renderers carry the RAW motion range they were distilled on. The same clamp is
+        applied before the renderer, so it never sees a motion outside its training range (a peak it
+        was not trained on is what makes frames flicker or vanish). Older renderers: no guard."""
+        rp = torch.load(renderer_path, map_location="cpu", weights_only=False)
+        g = (rp.get("emotion_renderer") or {}).get("range_guard")
+        if not g:
+            return None
+        lo, hi = (torch.tensor(x, dtype=self.r_dtype, device=self.device) for x in g)
+        print(f"[qwen_avatar] renderer range guard active (raw motion within [{float(lo.min()):.1f}, "
+              f"{float(hi.max()):.1f}])", flush=True)
+        return lo, hi
 
     def reset(self) -> None:
         self.fx.reset()
@@ -194,7 +208,8 @@ class AudioMotionEngine:
         current label (raw avatar units), eased in/out (~0.5 s) so a change never jumps."""
         e = self._EMO.emotion_index(self.emo["emotion"])
         target = self.emo_offsets[e] * float(self.emo["offset"])
-        self._off_cur.mul_(0.85).add_(target, alpha=0.15)
+        a_ = self._EMO.OFFSET_EASE
+        self._off_cur.mul_(1.0 - a_).add_(target, alpha=a_)
         if float(self._off_cur.abs().max()) < 1e-6:
             return motion
         return motion + self._off_cur.to(motion.dtype)
@@ -223,6 +238,8 @@ class AudioMotionEngine:
         """[n,32] motion -> uint8 RGB [n,H,W,3] (the try19 _render_motion, no server object)."""
         t0 = time.perf_counter()
         mo = motion.reshape(-1, 32).to(self.device, dtype=self.r_dtype)
+        if self.guard is not None:
+            mo = torch.max(torch.min(mo, self.guard[1]), self.guard[0])
         n = int(mo.shape[0])
         if self.blink_len > 0:
             ph = (torch.arange(n, device=self.device) + self.render_cursor) % self.blink_len

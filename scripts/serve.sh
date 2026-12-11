@@ -5,9 +5,9 @@
 #
 #   bash scripts/serve.sh [--motion_gain 1.2] [--device cuda:0]
 #
-# Emotion (optional; notebooks/05_train_emotion_lora + 06_train_emotion_renderer). Unset = the
+# Emotion (optional; notebooks/05a + 05b + 05c). Unset = the
 # original avatar, exactly as before:
-#   AVATAR_RENDERER=/path/renderer_emotion.pt   distilled renderer (default: weights/renderer_narrow.pt)
+#   AVATAR_RENDERER=/path/renderer_emotion_final.pt   distilled renderer (default: weights/renderer_narrow.pt)
 #   AVATAR_EMOTION_PACK=/path/emotion_adapter.pt  emotion LoRA adapter for $ADAPTER
 #   AVATAR_EMOTION=happy                        start emotion (none|neutral|happy|sad|angry|surprise|disgust)
 #   AVATAR_EMOTION_CFG=1.5  AVATAR_EMOTION_STRENGTH=1.0  AVATAR_EMOTION_OFFSET=0.0
