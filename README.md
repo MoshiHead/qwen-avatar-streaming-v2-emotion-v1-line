@@ -343,3 +343,6 @@ on a synthetic task); runtime engine + renderer + previews; the avatar service a
 protocol check (sample-exact audio, cancel) and against the Qwen server's real `AvatarSink`;
 the multi-worker generation supervisor (restart, global target, resume) with stand-in workers.
 The PersonaPlex teacher itself needs the GPU pod (Notebook 1 runs it).
+
+
+just push check
