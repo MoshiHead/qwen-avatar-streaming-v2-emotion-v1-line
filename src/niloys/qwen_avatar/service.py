@@ -53,11 +53,13 @@ from qwen_avatar import timeline as TL
 # Module level ON PURPOSE: with `from __future__ import annotations` FastAPI resolves the
 # handler's "WebSocket" annotation from module globals; a local import inside build_app()
 # leaves it unresolved, FastAPI then treats `ws` as a query parameter and rejects every
-# connection with HTTP 403. (Optional so the torch/fastapi-free unit tests can import this.)
+# connection with HTTP 403. The same applies to the "request: Request" annotation of POST /emotion:
+# a local import left it unresolved and every POST /emotion answered HTTP 422 (found in the 05c smoke
+# run). (Optional so the torch/fastapi-free unit tests can import this.)
 try:
-    from fastapi import WebSocket, WebSocketDisconnect
+    from fastapi import Request, WebSocket, WebSocketDisconnect
 except ImportError:                                    # pragma: no cover
-    WebSocket = WebSocketDisconnect = None
+    Request = WebSocket = WebSocketDisconnect = None
 
 
 class JpegEncoder:
