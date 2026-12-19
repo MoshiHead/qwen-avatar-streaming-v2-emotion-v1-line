@@ -119,8 +119,13 @@ def _eye_mask(h, w, device, cy=0.405, rx=0.145, ry=0.070, feather=0.10, xs=(0.36
 class Teacher:
     """IMTRenderer on the avatar reference, with the runtime blink composite."""
 
-    def __init__(self, ckpt, ref, blink, device, imtalker_dir=_IMT, blink_mode="delta"):
+    def __init__(self, ckpt, ref, blink, device, imtalker_dir=_IMT, blink_mode="delta", tone_fix=False):
+        """tone_fix: add ONE constant per-channel colour offset to every rendered frame so that the motion latent of
+        ref.jpeg draws ref.jpeg's own mean colour. The stage A fine-tune can drift the global colour of the avatar
+        (v3: -11 / 255 on every channel, with identical face geometry); the narrow students are gated against the
+        ORIGINAL narrow renderer, which keeps ref.jpeg's colours, so they must not be distilled towards the drift."""
         _imt_path(imtalker_dir)
+        self.tone = torch.zeros(1, 3, 1, 1, device=device)
         from PIL import Image
         import torchvision.transforms as T
         from renderer.models import IMTRenderer
@@ -163,6 +168,14 @@ class Teacher:
             self.open_maps = [m[self.open_idx:self.open_idx + 1].float() for m in self.blink_maps]
             act = torch.stack([(bm[t] - bm[self.open_idx]).norm() for t in range(bm.shape[0])])
             self.blink_active = (act > act.max() * 0.15).nonzero().flatten().tolist()
+        self.tone_fix = bool(tone_fix)
+        if self.tone_fix:
+            with torch.no_grad():                    # eyes-open neutral frame of ref.jpeg's own latent (no blink phase)
+                img = self.render(self.ref_x.reshape(1, 32).float())
+                self.tone = (self.ref - img).mean(dim=(2, 3), keepdim=True)
+            print("[teacher] tone fix: ref.jpeg latent drawn by the teacher is off by RGB "
+                  f"{[round(-float(v) * 255, 1) for v in self.tone.flatten()]} (0-255); "
+                  "a constant offset removes it from every teacher frame", flush=True)
 
     @torch.no_grad()
     def render(self, motion, phase=None):
@@ -182,7 +195,7 @@ class Teacher:
             m_c = tuple(comp)
         m_r = tuple(m.expand(B, -1, -1, -1) for m in self.m_r)
         f_r = [f.expand(B, -1, -1, -1) for f in self.f_r]
-        return g.decode(m_c, m_r, f_r).float().clamp(0, 1)
+        return (g.decode(m_c, m_r, f_r).float() + self.tone).clamp(0, 1)
 
 
 # ---------------------------------------------------------------- face regions (PersonaPlex mask)
@@ -576,7 +589,9 @@ class Evaluator:
         self.M, self.PH, self.idx = make_eval_set(bank, blink_len, open_ph, n_per=args.eval_frames,
                                                   win=args.eval_window)
         self.guard = (bank["range_lo"], bank["range_hi"])
-        key = f"{bank['hash']}|{Path(args.teacher).stat().st_size}|{teacher.blink_mode}|{self.M.shape[0]}"
+        tone = getattr(teacher, "tone", None)                     # the teacher's colour correction is part of the cache key
+        key = (f"{bank['hash']}|{Path(args.teacher).stat().st_size}|{teacher.blink_mode}|{self.M.shape[0]}|"
+               f"tone={[round(float(v), 4) for v in tone.flatten()] if tone is not None else None}")
         cache = Path(out) / "eval_cache.pt"
         c = torch.load(cache, map_location="cpu", weights_only=False) if cache.exists() else {}
         if c.get("key") == key:
@@ -698,6 +713,9 @@ def parse_args():
     ap.add_argument("--blink", default="", help="weights/blink_motion.pt ('' = no blink)")
     ap.add_argument("--blink_mode", default="auto", choices=["auto", "delta", "replace", "none"],
                     help="auto: the composite the ORIGINAL narrow renderer reproduces best (keeps neutral blinking)")
+    ap.add_argument("--teacher_tone_fix", type=int, default=1,
+                    help="1 = remove the stage A teacher's global colour drift of ref.jpeg (constant per-channel offset on "
+                         "every teacher frame) so the students keep the avatar's colours like the original narrow renderer")
     ap.add_argument("--require_gate", default="", help="comma list of gate jsons that must have passed")
     ap.add_argument("--imtalker_dir", default=str(_IMT))
     ap.add_argument("--out", required=True)
@@ -786,7 +804,7 @@ def main():
 
     # ---- models: one avatar, one reference image for teacher and student
     teacher = Teacher(a.teacher, a.ref, a.blink or None, device, a.imtalker_dir,
-                      "delta" if a.blink_mode == "auto" else a.blink_mode)
+                      "delta" if a.blink_mode == "auto" else a.blink_mode, tone_fix=bool(a.teacher_tone_fix))
     orig, orig_pack = load_student_renderer(a.orig, device)
     if a.blink_mode == "auto" and teacher.blink_maps is not None:
         inherited = (init_pack_peek(a.init).get("emotion_renderer") or {}).get("blink_mode")
@@ -911,7 +929,8 @@ def main():
             pk = {"cfg": init_pack["cfg"], "model": {k_: v_.detach().cpu() for k_, v_ in ema.state_dict().items()},
                   "step": step, "val_psnr": float(m["psnr"].get("data", {}).get("full", float("nan"))),
                   "emotion_renderer": {"marker": MARKER, "stage": a.stage, "teacher": str(a.teacher), "ref": str(a.ref),
-                                       "blink_mode": teacher.blink_mode, "orig": str(a.orig), "init": str(a.init),
+                                       "blink_mode": teacher.blink_mode, "teacher_tone_fix": teacher.tone_fix,
+                                       "orig": str(a.orig), "init": str(a.init),
                                        "emotion_pack": str(a.emotion_pack), "bank": want, "gate_pass": g["pass"],
                                        "score": score, "ref_landmarks": ref_lm, "frozen": list(FROZEN),
                                        "range_guard": [guard[0].tolist(), guard[1].tolist()]}}

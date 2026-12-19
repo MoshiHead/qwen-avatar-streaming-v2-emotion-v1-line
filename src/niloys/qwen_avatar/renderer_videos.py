@@ -148,7 +148,8 @@ def main():
         raise SystemExit(f"{a.final} is not a gate-passed final-stage renderer (marker={er.get('marker')}, "
                          f"stage={er.get('stage')}, gate_pass={er.get('gate_pass')})")
     bm = a.blink_mode or er.get("blink_mode") or "delta"           # default: exactly what the distillation used
-    teacher = Teacher(a.teacher, a.ref, a.blink or None, dev, a.imtalker_dir, bm if a.blink else "none")
+    teacher = Teacher(a.teacher, a.ref, a.blink or None, dev, a.imtalker_dir, bm if a.blink else "none",
+                      tone_fix=bool(er.get("teacher_tone_fix", False)))      # the same teacher the students were gated on
     blink = int(getattr(D_fin.cfg, "blink_len", 0) or 0)
     print(f"[videos] cfg {cfg:g} offset {off:g} gain {gain:g} | teacher {Path(a.teacher).name} | original "
           f"{Path(a.orig).name} | final {Path(a.final).name} (step {fin_pack.get('step')})", flush=True)

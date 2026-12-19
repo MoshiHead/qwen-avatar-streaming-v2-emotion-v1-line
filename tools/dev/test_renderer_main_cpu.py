@@ -39,7 +39,8 @@ def check(name, cond, detail=""):
 
 # ---- stubs for what needs the pod (IMTRenderer, landmarks, VGG)
 class StubTeacher:
-    def __init__(self, ckpt, ref, blink, device, imtalker_dir, blink_mode):
+    def __init__(self, ckpt, ref, blink, device, imtalker_dir, blink_mode, tone_fix=False):
+        self.tone, self.tone_fix = torch.zeros(1, 3, 1, 1), bool(tone_fix)
         self.blink_mode, self.blink_maps, self.blink_active, self.open_idx, self.blink_len = "none", None, [], 0, 0
         self.ref_x = torch.zeros(1, 32)
         self.ref = torch.full((1, 3, R, R), 0.5)
