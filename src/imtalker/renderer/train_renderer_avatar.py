@@ -81,6 +81,10 @@ def parse_args(argv=None):
     p.add_argument("--p_emotional", type=float, default=0.75, help="prob. that the target is an emotional frame")
     p.add_argument("--p_same_clip_ref", type=float, default=0.1,
                    help="prob. of the original objective (reference from the same clip) - keeps identity fidelity")
+    p.add_argument("--p_identity", type=float, default=0.1,
+                   help="prob. of the IDENTITY ANCHOR pair: reference = target = --test_ref (the avatar's own motion "
+                        "latent must still draw the avatar; without it the neutral anchor drifts and the stage A "
+                        "teacher gate fails with identity/anchor)")
     p.add_argument("--train_dense_encoder", type=int, default=0, help="also fine-tune the appearance encoder")
     p.add_argument("--ema_decay", type=float, default=0.999)
     p.add_argument("--save_every", type=int, default=2000)
@@ -165,6 +169,10 @@ class PairData(torch.utils.data.Dataset):
 
     def __getitem__(self, i):
         a = self.args
+        if self.test_ref is not None and a.p_identity > 0 and random.random() < a.p_identity:
+            # identity anchor: the deployment image drives itself. Zero face mask -> only the global L1 / VGG /
+            # GAN terms apply (there are no landmarks for ref.jpeg), which is exactly a reconstruction loss.
+            return {"ref": self.test_ref, "target": self.test_ref, "mask": torch.zeros(1, 512, 512)}
         pool = self.emotional if (self.emotional and random.random() < a.p_emotional) else self.neutral
         stem = random.choice(pool)
         fr = self.clips[stem]["frames"]
