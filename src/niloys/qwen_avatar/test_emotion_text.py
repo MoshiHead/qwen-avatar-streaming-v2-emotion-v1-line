@@ -289,7 +289,8 @@ class FakeEmoEngine:
     def render(self, motion):
         return np.zeros((2, 1, 1, 3), np.uint8)
 
-    def set_emotion(self, emotion=None, cfg=None, strength=None, offset=None, blend=True):
+    def set_emotion(self, emotion=None, cfg=None, strength=None, offset=None, clamp=None, blend=True):
+        # same signature as AudioMotionEngine.set_emotion (AvatarService.set_emotion passes clamp=)
         self.sets.append((self.calls, emotion))           # applied before step number calls+1
         if emotion is not None:
             self.emo = emotion
