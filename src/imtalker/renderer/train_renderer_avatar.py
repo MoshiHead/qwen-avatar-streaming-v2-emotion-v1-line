@@ -81,7 +81,11 @@ def parse_args(argv=None):
     p.add_argument("--p_emotional", type=float, default=0.75, help="prob. that the target is an emotional frame")
     p.add_argument("--p_same_clip_ref", type=float, default=0.1,
                    help="prob. of the original objective (reference from the same clip) - keeps identity fidelity")
-    p.add_argument("--p_identity", type=float, default=0.1,
+    p.add_argument("--tone_match", type=int, default=1,
+                   help="1 = when the reference is --test_ref, shift the target's colour tone (dataset background -> "
+                        "ref.jpeg background) so the avatar keeps ref.jpeg's own colours instead of drifting to the "
+                        "dataset's (the v2 run drew ref.jpeg ~10/255 darker: gate identity/anchor 6.05 vs limit 4.28)")
+    p.add_argument("--p_identity", type=float, default=0.25,
                    help="prob. of the IDENTITY ANCHOR pair: reference = target = --test_ref (the avatar's own motion "
                         "latent must still draw the avatar; without it the neutral anchor drifts and the stage A "
                         "teacher gate fails with identity/anchor)")
@@ -147,6 +151,26 @@ class PairData(torch.utils.data.Dataset):
         self.length = length
         self.tf = T.Compose([T.Resize((512, 512)), T.ToTensor()])
         self._mask_cache = {}
+        self.tone_shift = None
+        if test_ref_tensor is not None and getattr(args, "tone_match", 0):
+            self.tone_shift = self._tone_shift()
+
+    @staticmethod
+    def _border_tone(x):
+        """Median colour [3,1,1] of the flat background (top band + left / right bands) of a [3,H,W] image."""
+        h, w = x.shape[1:]
+        band = torch.cat([x[:, : h // 32, :].reshape(3, -1), x[:, :, : w // 20].reshape(3, -1),
+                          x[:, :, -(w // 20):].reshape(3, -1)], 1)
+        return band.median(1).values.view(3, 1, 1)
+
+    def _tone_shift(self):
+        """ref.jpeg background colour - dataset background colour ([3,1,1], added to targets drawn from ref.jpeg)."""
+        stems = sorted(self.all_neutral)[:: max(1, len(self.all_neutral) // 24)][:24]
+        tones = torch.stack([self._border_tone(self.img(s, self.all_clips[s]["frames"][0])) for s in stems])
+        shift = self._border_tone(self.test_ref) - tones.median(0).values
+        print(f"[tone] ref.jpeg background minus dataset background (0-255): "
+              f"{[round(float(v) * 255, 1) for v in shift.flatten()]}", flush=True)
+        return shift
 
     def __len__(self):
         return self.length
@@ -182,6 +206,8 @@ class PairData(torch.utils.data.Dataset):
             ref = self.img(stem, random.choice(fr))
         elif self.test_ref is not None and r < a.p_same_clip_ref + a.p_test_ref:
             ref = self.test_ref
+            if self.tone_shift is not None:      # drawn on ref.jpeg -> keep ref.jpeg's colours, not the dataset's
+                target = (target + self.tone_shift).clamp(0, 1)
         else:
             ns = random.choice(self.neutral)
             ref = self.img(ns, random.choice(self.clips[ns]["frames"]))

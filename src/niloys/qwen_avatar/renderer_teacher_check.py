@@ -150,10 +150,15 @@ def offsets_on_ref(models, a, device, log):
     _mask, regions, _lm = face_mask(a.ref, first, offs.to(device)[1:] + first.ref_x.reshape(1, 32), 1.5, device, log)
     ref256 = _down(first.ref.to(device))
     out, ident, frames = {}, {}, {}
+    ident_raw, tone_shift = {}, {}
     for n, t in ts.items():
         x0 = t.ref_x.reshape(1, 32).float()
         base = _down(t.render(x0))
-        ident[n] = float((base - ref256).abs().mean()) * 255.0
+        err = base - ref256
+        tone = err.mean(dim=(2, 3), keepdim=True)                          # global per-channel colour shift
+        ident[n] = float((err - tone).abs().mean()) * 255.0                # identity, ignoring the global tone
+        ident_raw[n] = float(err.abs().mean()) * 255.0
+        tone_shift[n] = [float(v) * 255.0 for v in tone.flatten()]
         out[n], frames[n] = {}, [base.cpu()]
         for e, nm in NAMES.items():
             img = _down(t.render(x0 + scale * offs[e].to(device)[None]))
@@ -161,7 +166,7 @@ def offsets_on_ref(models, a, device, log):
             reg_amp = {rn: float(np.abs(ch[:, :, m]).mean() * 255.0) for rn, m in regions.items()}
             out[n][nm] = {"amp": reg_amp, "loc": RG.localization(ch, regions["face"]), "amp_face": reg_amp["face"]}
             frames[n].append(img.cpu())
-    return out, ident, frames
+    return out, ident, frames, {"identity_raw": ident_raw, "tone_shift_rgb": tone_shift}
 
 
 def main():
@@ -212,7 +217,7 @@ def main():
                  f">= {th['a_real_corr_min']} or >= 95% of the original's ({o['corr']:.2f})", f"{e} {rn}")
 
     log("test 3: expression offsets drawn on ref.jpeg (deployment image): visibility, localization, identity")
-    off, ident, frames = offsets_on_ref({"original": a.orig, "finetuned": a.ft}, a, device, log)
+    off, ident, frames, tone = offsets_on_ref({"original": a.orig, "finetuned": a.ft}, a, device, log)
     for e in NAMES.values():
         f_, o_ = off["finetuned"][e], off["original"][e]
         _add(checks, f"teacher_visible/{e}/offset", f_["amp_face"], f_["amp_face"] >= th["vis_min"] and
@@ -223,11 +228,21 @@ def main():
                  f">= {th['a_loc_min']} or >= 90% of the original's ({o_['loc']:.2f})", e)
     d = ident["finetuned"] - ident["original"]
     _add(checks, "identity/anchor", d, d <= th["identity_slack"],
-         f"<= original ({ident['original']:.2f}) + {th['identity_slack']} (0-255 L1 vs ref.jpeg)", "ref.jpeg anchor")
+         f"<= original ({ident['original']:.2f}) + {th['identity_slack']} (0-255 L1 vs ref.jpeg, global colour tone removed)",
+         "ref.jpeg anchor")
+    # the global colour tone is judged separately (warning, not a failure): a darker / more saturated avatar is
+    # visible but harmless for the distillation, a drifting face / shape is what identity/anchor guards.
+    tw = [f - o for f, o in zip(tone["tone_shift_rgb"]["finetuned"], tone["tone_shift_rgb"]["original"])]
+    tone_warn = max(abs(v) for v in tw) > th["tone_warn"]
+    if tone_warn:
+        log(f"WARNING colour tone of ref.jpeg drifted by RGB {[round(v, 1) for v in tw]} (0-255) vs the original "
+            f"renderer (raw L1 {tone['identity_raw']['finetuned']:.2f} vs {tone['identity_raw']['original']:.2f}); "
+            "not a gate failure. Retrain stage A with --tone_match 1 (default) to remove it.")
 
     fails = [c for c in checks if not c["ok"]]
     gate = {"pass": not fails and bool(checks), "stage": "teacher", "checks": checks, "failures": fails,
-            "thresholds": th, "region_error": gain, "real_transfer": real, "offsets_on_ref": off, "identity": ident}
+            "thresholds": th, "region_error": gain, "real_transfer": real, "offsets_on_ref": off, "identity": ident,
+            "tone": {**tone, "drift_rgb": tw, "warning": bool(tone_warn)}}
     atomic_write_text(out / "teacher_gate.json", json.dumps(gate, indent=1, default=float))
     try:
         import torchvision

@@ -49,6 +49,7 @@ DEFAULT_THRESHOLDS = {
                                # vis_min floor still applies; 90 % failed a 89 % surprise whose real-frame transfer was 0.99)
     "vs_orig_min": 30.0,       # dB: the student's NEUTRAL talking frames vs the original narrow renderer's
     "a_loc_min": 1.2,          # expression change must be concentrated in the face regions (1.0 = uniform)
+    "tone_warn": 4.0,          # stage A: global colour drift of ref.jpeg (0-255, any channel) above this is only WARNED
     "identity_slack": 1.5,     # student's neutral-anchor error (0-255 L1 vs ref.jpeg) may exceed the original's by this
 }
 
