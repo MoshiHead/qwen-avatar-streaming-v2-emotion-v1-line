@@ -206,10 +206,12 @@ def _down_bool(m):
     return (F.avg_pool2d(t, 2)[0, 0] > 0.5).numpy()
 
 
-def face_mask(ref_path, teacher, probe_motions, upper_weight=1.5, device="cuda", log=print):
+def face_mask(ref_path, teacher, probe_motions, upper_weight=1.5, device="cuda", log=print, lower_weight=0.0):
     """-> (weight [1,1,512,512], regions {face, brows, eyes, mouth: bool [256,256]}, landmarks | None).
     weight = eyes + mouth + upper_weight x brows/glabella/forehead from ref.jpeg landmarks (the PersonaPlex
-    mask); without face_alignment: the pixels that move across the motion bank (face region only)."""
+    mask) + lower_weight x the rest of nose-to-chin (open mouth / teeth / chin; 0 = the original mask); without
+    face_alignment: the pixels that move across the motion bank (face region only). The gate REGIONS never
+    change with lower_weight: only the training weights do."""
     try:
         import cv2                                                    # noqa: F401
         import face_alignment
@@ -223,6 +225,9 @@ def face_mask(ref_path, teacher, probe_motions, upper_weight=1.5, device="cuda",
         lm = np.asarray(res[0], np.float32)[:68, :2] / 512.0
         eye, mouth, upper = clip_masks(lm)
         m = np.clip(eye + mouth, 0, 1) + upper_weight * upper * (1 - np.clip(eye, 0, 1))
+        if lower_weight > 0:
+            from train_renderer_avatar import lower_face_mask
+            m = m + lower_weight * lower_face_mask(lm) * (1 - np.clip(mouth, 0, 1)) * (1 - np.clip(m, 0, 1))
         e_, mo_, up_ = _down_bool(eye[..., 0]), _down_bool(mouth[..., 0]), _down_bool(upper[..., 0])
         regions = {"brows": up_ & ~e_, "eyes": e_, "mouth": mo_, "face": e_ | mo_ | up_}
         log(f"face mask from ref landmarks (eyes+mouth+{upper_weight}x brows/forehead), coverage "
@@ -258,6 +263,12 @@ def bank_hash(args, stage):
     for f in (args.base, args.emotion_pack if stage == "final" else ""):
         if f:
             h.update(Path(f).name.encode() + str(Path(f).stat().st_size).encode())
+    if stage == "final" and args.emotion_pack:
+        # the bank is built from the pack's RUNTIME defaults (display offset, motion clamp); two packs that differ only in
+        # these numbers have the same name and size, so they must be told apart here or a stale bank would be reused
+        from qwen_avatar.emotion import load_emotion_pack
+        ep = load_emotion_pack(args.emotion_pack)
+        h.update(f"pack_offset={(ep.get('defaults') or {}).get('offset')};pack_clamp={ep.get('motion_clamp')};".encode())
     return h.hexdigest()[:16]
 
 
@@ -740,6 +751,9 @@ def parse_args():
     ap.add_argument("--loss_temporal", type=float, default=5.0, help="temporal-pair loss (student change == teacher change)")
     ap.add_argument("--anchor_weight", type=float, default=5.0, help="identity anchor: motion of ref.jpeg -> ref.jpeg")
     ap.add_argument("--upper_face_weight", type=float, default=1.5)
+    ap.add_argument("--lower_face_weight", type=float, default=1.0,
+                    help="face-loss weight of the nose-to-chin area outside the closed-lip mask (open mouth, teeth, "
+                         "chin); 0 = the previous mask. Changes only the training weights, never the gate regions")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--eval_every", type=int, default=1000)
     ap.add_argument("--eval_frames", type=int, default=16, help="frames per emotion in the evaluation set")
@@ -821,7 +835,8 @@ def main():
     log(f"teacher {Path(a.teacher).name} (blink {teacher.blink_mode}, loop {teacher.blink_len}) | student init "
         f"{Path(a.init).name} params={D.num_params():,} blink_len={blink_len} | frozen: {', '.join(FROZEN)}")
     probe = torch.cat([m for m, v in zip(bank["seqs"][0]["m"], bank["seqs"][0]["val"]) if not v])
-    mask, regions, ref_lm = face_mask(a.ref, teacher, probe, a.upper_face_weight, device, log)
+    mask, regions, ref_lm = face_mask(a.ref, teacher, probe, a.upper_face_weight, device, log,
+                                      lower_weight=a.lower_face_weight)
     guard = (bank["range_lo"], bank["range_hi"])
     log(f"range guard (raw motion, train range + 10 %): |lo| max {float(guard[0].abs().max()):.1f}, "
         f"hi max {float(guard[1].max()):.1f}")

@@ -22,7 +22,8 @@ else:
               f'--require_gate {shlex.quote(str(FT_EXP / "teacher_gate.json"))},{shlex.quote(str(B1 / "gate.json"))} '
               f'--out {shlex.quote(str(B2))} --steps {B2_STEPS} --warmup {B2_WARMUP} --batch {B2_BATCH} --lr {B2_LR} '
               f'--eval_every {B2_EVAL_EVERY} --gen_clips {B2_GEN_CLIPS} --gen_cfgs {B2_GEN_CFGS} --n_trans {B2_TRANS} '
-              f'--loss_temporal {B2_LOSS_TEMPORAL} --default_offset {DEFAULT_OFFSET} --device cuda'
+              f'--loss_temporal {B2_LOSS_TEMPORAL} --default_offset {DEFAULT_OFFSET} '
+              f'--lower_face_weight {LOWER_FACE_WEIGHT} --device cuda'
               + (" --no_gate_exit" if SMOKE_TEST else ""))
 '''
 

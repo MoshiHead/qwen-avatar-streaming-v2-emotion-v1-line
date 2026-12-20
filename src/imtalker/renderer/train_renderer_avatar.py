@@ -124,6 +124,21 @@ def upper_face_mask(lm, size=512, dilate_iters=2):
     return (m > 0).astype(np.float32)[..., None]
 
 
+def lower_face_mask(lm, size=512, dilate_iters=1):
+    """Nose base -> chin, jaw corner to jaw corner (68-pt landmarks, normalized). [H, W, 1] float32.
+    The eye / mouth masks follow the CLOSED lips of the reference, so an opened mouth, the teeth, the lower lip
+    and the chin fall outside them (the stage B narrow renderer lost exactly these pixels on happy / surprise /
+    disgust). This region keeps them inside the face loss whatever the mouth does."""
+    import cv2
+    pts = np.asarray(lm, dtype=np.float32) * size
+    poly = np.concatenate([pts[4:13], pts[31:36], pts[48:68]], 0)       # jaw 4..12 + nose base + all lip points
+    m = np.zeros((size, size), np.uint8)
+    cv2.fillConvexPoly(m, cv2.convexHull(poly.astype(np.int32)), 255)
+    if dilate_iters:
+        m = cv2.dilate(m, np.ones((7, 7), np.uint8), iterations=dilate_iters)
+    return (m > 0).astype(np.float32)[..., None]
+
+
 def clip_masks(lm, size=512):
     from dataset import create_eye_mouth_mask      # renderer/dataset.py (same masks as renderer/train.py)
     eye, mouth = create_eye_mouth_mask(np.asarray(lm, dtype=np.float32), size, 0, 2, 2)

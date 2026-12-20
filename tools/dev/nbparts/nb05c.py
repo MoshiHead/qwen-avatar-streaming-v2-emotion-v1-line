@@ -11,6 +11,7 @@ NEED_C = ["scripts/env.sh", "scripts/setup_env.sh", "scripts/prepare_student.sh"
           "scripts/serve.sh", "src/niloys/qwen_avatar/emotion.py", "src/niloys/qwen_avatar/emotion_data.py",
           "src/niloys/qwen_avatar/emotion_preview.py", "src/niloys/qwen_avatar/train_emotion_renderer.py",
           "src/niloys/qwen_avatar/renderer_gate.py", "src/niloys/qwen_avatar/renderer_videos.py",
+          "src/niloys/qwen_avatar/pack_defaults.py",
           "src/niloys/qwen_avatar/service.py", "src/niloys/qwen_avatar/check_service.py",
           "src/niloys/qwen_avatar/engine.py", "src/niloys/student/model.py", "src/niloys/student/renderer.py",
           "src/imtalker/renderer/train_renderer_avatar.py", "src/imtalker/renderer/models.py",

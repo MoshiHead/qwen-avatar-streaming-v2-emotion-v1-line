@@ -15,7 +15,7 @@ COMMON_CFG = r'''
 SMOKE_TEST = False
 
 # ---- the avatar project (same folder as notebook 04: the code must contain the emotion files)
-PROJECT_URL    = "https://github.com/MoshiHead/qwen-avatar-streaming-v2-emotion-v1.git"
+PROJECT_URL    = "https://github.com/MoshiHead/qwen-avatar-streaming-v2-emotion-v1-line.git"
 PROJECT_BRANCH = ""                                         # "" = default branch
 PROJECT_DIR    = "/workspace/new-qwen-motion-adapter-ready" # shared with notebook 04
 

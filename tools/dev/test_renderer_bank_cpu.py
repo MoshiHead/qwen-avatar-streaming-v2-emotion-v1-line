@@ -163,6 +163,31 @@ check("guard is wider than the data (10 % margin)", bool((bank_f["range_hi"] > t
 check("bank hash depends on the stage and the options",
       bank_f["hash"] != bank_e["hash"] and bank_f["hash"] != TR.bank_hash(make_args(n_trans=9), "final"))
 check("bank hash is stable", bank_f["hash"] == TR.bank_hash(make_args(), "final"))
+
+# ---- a pack that differs ONLY in its runtime defaults (qwen_avatar.pack_defaults) is a different bank
+from qwen_avatar.pack_defaults import main as pack_defaults_main            # noqa: E402
+tuned_path = tmp / "emotion_adapter_tuned.pt"
+pack_defaults_main(["--pack", str(pack_path), "--out", str(tuned_path), "--offset", "0.3", "--clamp", "35"])
+tp = torch.load(tuned_path, map_location="cpu", weights_only=False)
+op = torch.load(pack_path, map_location="cpu", weights_only=False)
+check("pack_defaults changes only the runtime defaults (offset, clamp)",
+      tp["defaults"]["offset"] == 0.3 and tp["motion_clamp"] == 35.0 and op["defaults"]["offset"] == 1.0
+      and op["motion_clamp"] == 16.0 and tp["defaults"]["cfg_scale"] == op["defaults"]["cfg_scale"])
+check("... and leaves every trained LoRA / emotion weight bit-identical",
+      all(torch.equal(tp["state"][k], op["state"][k]) for k in op["state"]) and set(tp["state"]) == set(op["state"]))
+check("a tuned pack loads through the runtime loader with the new offset / clamp",
+      load_emotion_student(base_path, tuned_path, dev, verbose=False)[3]["defaults"]["offset"] == 0.3)
+check("the bank hash tells a tuned pack from the original (same name length is not enough)",
+      TR.bank_hash(make_args(emotion_pack=str(tuned_path)), "final") != bank_f["hash"])
+bank_t = TR.build_bank(make_args(emotion_pack=str(tuned_path), default_offset=0.3, p_offset_gen=1.0), dev, logs.append, "final")
+check("the bank follows the pack's offset (0.3 sits closer to the plain LoRA output than 1.0)",
+      np.mean([float((a - b).abs().mean()) for a, b in zip(bank_t["seqs"][1]["m"], S[1]["m"]) if a.shape == b.shape])
+      < np.mean(lat))
+try:
+    pack_defaults_main(["--pack", str(pack_path), "--out", str(pack_path)])
+    check("pack_defaults refuses to overwrite the 05b export", False)
+except SystemExit:
+    check("pack_defaults refuses to overwrite the 05b export", True)
 M, PH, idx = TR.make_eval_set(bank_f, 10, 0, n_per=8, win=16)
 check("eval set from the real bank: data / offset / gen transfer sets, base / transition / gen / data windows",
       set(idx["transfer"]) == {"data", "offset", "gen"} and {"base", "transition", "gen", "data"} <= set(idx["windows"]))

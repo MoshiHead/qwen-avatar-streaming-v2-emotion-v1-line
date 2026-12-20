@@ -16,6 +16,14 @@ B2_LOSS_TEMPORAL = 5.0        # temporal-pair loss weight
 BLINK_MODE    = "auto"        # auto = inherited from the B1 renderer's pack (the composite B1 was gated with)
 VIDEO_SECONDS = 10.0          # length of the comparison videos
 VIDEO_CFG     = None          # None = the pack's default guidance (what the service uses); or e.g. 2.0
+PACK_OFFSET   = 0.5           # display offset written into a TUNED COPY of the pack (None = use the 05b pack as it is, 1.0).
+                              # Measured on the 05b grids: 1.0 holds the mouth open and damps the lip movement (surprise
+                              # 0.43x, disgust 0.78x), +71 % duplicated edges on happy. B2's bank, the comparison videos
+                              # and notebook 04 all read this one value from the pack: the LoRA weights are not changed.
+PACK_CLAMP    = 35.0          # motion clamp of the tuned copy (None = keep 16). 05b's diagnose: raw motion is far inside
+                              # the renderer-safe range (22.8 vs 31.8) while the clamp of 16 flattens happy / surprise /
+                              # disgust peaks, i.e. holds the mouth pose instead of letting it move with the speech.
+LOWER_FACE_WEIGHT = 1.0       # B2 face-loss weight of the open-mouth / teeth / chin area (0 = the previous mask)
 # ============================================================================
 if SMOKE_TEST:
     WORK_DIR = WORK_DIR.rstrip("/") + "_smoke"
@@ -79,6 +87,14 @@ if _meta["type"] != "qwen_avatar_emotion_adapter":
     fail(f"{PACK} is not an emotion adapter pack")
 if _meta["base"] and _meta["base"] != ADAPTER_SHA:
     fail("This emotion adapter was trained on a different base adapter than the one configured here.")
+if PACK_OFFSET is not None or PACK_CLAMP is not None:
+    # a TUNED COPY (the 05b export stays untouched): only the runtime defaults change, the LoRA weights are identical
+    _tuned = WORK / "export" / f"emotion_adapter_{RUN_NAME}_tuned.pt"
+    _tuned.parent.mkdir(parents=True, exist_ok=True)
+    psh(f'"$PY" -m qwen_avatar.pack_defaults --pack {shlex.quote(str(PACK))} --out {shlex.quote(str(_tuned))}'
+        + (f" --offset {PACK_OFFSET}" if PACK_OFFSET is not None else "")
+        + (f" --clamp {PACK_CLAMP}" if PACK_CLAMP is not None else ""), quiet=False)
+    PACK = _tuned
 ok(f"emotion pack {PACK.name} (step {_meta['step']}) | teacher {FT_CKPT.name} | B1 {EARLY.name} | data {DATA}")
 (ok if TEST.exists() else warn)(f"Test audio: {TEST}")
 '''
