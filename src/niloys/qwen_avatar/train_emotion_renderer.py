@@ -268,7 +268,12 @@ def bank_hash(args, stage):
         # these numbers have the same name and size, so they must be told apart here or a stale bank would be reused
         from qwen_avatar.emotion import load_emotion_pack
         ep = load_emotion_pack(args.emotion_pack)
-        h.update(f"pack_offset={(ep.get('defaults') or {}).get('offset')};pack_clamp={ep.get('motion_clamp')};".encode())
+        h.update(f"pack_offset={(ep.get('defaults') or {}).get('offset')};pack_clamp={ep.get('motion_clamp')};"
+                 f"pack_step={ep.get('step')};".encode())
+        # the LoRA weights themselves: two packs of the same name / size / step (e.g. a re-selected one) must not share a bank
+        sd = ep.get("state") or {}
+        h.update(("weights=" + ",".join(f"{k}:{float(v.double().sum()):.6g}" for k, v in sorted(sd.items())
+                                         if hasattr(v, "double"))).encode())
     return h.hexdigest()[:16]
 
 
