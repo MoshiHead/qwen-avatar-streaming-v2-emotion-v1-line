@@ -50,7 +50,7 @@ class StubTeacher:
         return (0.5 + torch.einsum("bd,dchw->bchw", torch.tanh(motion.float().cpu() / 4), self.W)).clamp(0, 1)
 
 
-def stub_face_mask(ref, teacher, probe, w, device, log, lower_weight=0.0):
+def stub_face_mask(ref, teacher, probe, w, device, log, lower_weight=0.0, mouth_weight=1.0):
     face = torch.zeros(R // 2, R // 2, dtype=torch.bool)
     face[4:28, 4:28] = True
     brows = torch.zeros_like(face)

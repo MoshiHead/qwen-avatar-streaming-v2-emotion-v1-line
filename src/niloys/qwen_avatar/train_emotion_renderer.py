@@ -116,6 +116,26 @@ def _eye_mask(h, w, device, cy=0.405, rx=0.145, ry=0.070, feather=0.10, xs=(0.36
     return mask.clamp(0, 1)
 
 
+def blink_composite(cur, blink, mask, open_map, mode):
+    """Blink composite on ONE feature level of the renderer's motion maps.
+
+    cur / blink [B,C,H,W]: the maps of the current motion / of the blink phase; open_map [1,C,H,W]: the eyes-open
+    phase of the blink loop; mask [1,1,H,W]: the soft eye ellipses (0..1).
+
+      replace  blink * mask + cur * (1 - mask)       the runtime's ORIGINAL composite. Inside the ellipses the NEUTRAL
+                                                     blink latent overwrites whatever the emotion drew there. The
+                                                     ellipse reaches the neutral brow position (y ~ 0.36 of the frame),
+                                                     so a raised brow (surprise, happy) is drawn TWICE (the raised one
+                                                     outside the mask, a neutral one inside) and every emotion's eyes
+                                                     (wide, squinting, drooping) are replaced by neutral open eyes.
+      delta    cur + mask * (blink - open_map)       only the eyelid deformation of the blink is added to the current
+                                                     eyes; with the eyes open (blink == open_map) it returns cur exactly.
+    """
+    if mode == "replace":
+        return blink * mask + cur * (1 - mask)
+    return cur + mask * (blink - open_map)
+
+
 class Teacher:
     """IMTRenderer on the avatar reference, with the runtime blink composite."""
 
@@ -187,11 +207,7 @@ class Teacher:
             idx = phase.to(self.device).long() % self.blink_len
             comp = []
             for cur, bl, mk, op in zip(m_c, self.blink_maps, self.eye_masks, self.open_maps):
-                b = bl.index_select(0, idx).float()
-                if self.blink_mode == "replace":
-                    comp.append(b * mk + cur * (1 - mk))
-                else:                                  # delta: blink deformation on the current eyes
-                    comp.append(cur + mk * (b - op))
+                comp.append(blink_composite(cur, bl.index_select(0, idx).float(), mk, op, self.blink_mode))
             m_c = tuple(comp)
         m_r = tuple(m.expand(B, -1, -1, -1) for m in self.m_r)
         f_r = [f.expand(B, -1, -1, -1) for f in self.f_r]
@@ -206,7 +222,8 @@ def _down_bool(m):
     return (F.avg_pool2d(t, 2)[0, 0] > 0.5).numpy()
 
 
-def face_mask(ref_path, teacher, probe_motions, upper_weight=1.5, device="cuda", log=print, lower_weight=0.0):
+def face_mask(ref_path, teacher, probe_motions, upper_weight=1.5, device="cuda", log=print, lower_weight=0.0,
+              mouth_weight=1.0):
     """-> (weight [1,1,512,512], regions {face, brows, eyes, mouth: bool [256,256]}, landmarks | None).
     weight = eyes + mouth + upper_weight x brows/glabella/forehead from ref.jpeg landmarks (the PersonaPlex
     mask) + lower_weight x the rest of nose-to-chin (open mouth / teeth / chin; 0 = the original mask); without
@@ -225,6 +242,8 @@ def face_mask(ref_path, teacher, probe_motions, upper_weight=1.5, device="cuda",
         lm = np.asarray(res[0], np.float32)[:68, :2] / 512.0
         eye, mouth, upper = clip_masks(lm)
         m = np.clip(eye + mouth, 0, 1) + upper_weight * upper * (1 - np.clip(eye, 0, 1))
+        if mouth_weight != 1.0:                       # the lips themselves (outside the eye ellipses) count more
+            m = m + (mouth_weight - 1.0) * np.clip(mouth, 0, 1) * (1 - np.clip(eye, 0, 1))
         if lower_weight > 0:
             from train_renderer_avatar import lower_face_mask
             m = m + lower_weight * lower_face_mask(lm) * (1 - np.clip(mouth, 0, 1)) * (1 - np.clip(m, 0, 1))
@@ -259,6 +278,11 @@ def bank_hash(args, stage):
     h.update((data / "index.json").read_bytes())
     for k in ("gen_clips", "gen_cfgs", "n_trans", "seed", "default_offset", "p_offset_gen"):
         h.update(f"{k}={getattr(args, k, None)};".encode())
+    # the TRAINING RECIPE is part of the identity too (it does not change the bank's motion, but it must stop a
+    # resume of a student that was trained against a different teacher composite / loss mask: it would otherwise
+    # find step == steps and silently train nothing)
+    for k in ("blink_mode", "lower_face_weight", "mouth_face_weight", "upper_face_weight"):
+        h.update(f"recipe_{k}={getattr(args, k, None)};".encode())
     h.update(stage.encode())
     for f in (args.base, args.emotion_pack if stage == "final" else ""):
         if f:
@@ -727,8 +751,11 @@ def parse_args():
     ap.add_argument("--teacher", required=True, help="IMTRenderer ckpt: the stage A fine-tune (renderer_avatar_ft.ckpt)")
     ap.add_argument("--ref", required=True, help="the avatar image (weights/ref.jpeg): reference of teacher AND student")
     ap.add_argument("--blink", default="", help="weights/blink_motion.pt ('' = no blink)")
-    ap.add_argument("--blink_mode", default="auto", choices=["auto", "delta", "replace", "none"],
-                    help="auto: the composite the ORIGINAL narrow renderer reproduces best (keeps neutral blinking)")
+    ap.add_argument("--blink_mode", default="delta", choices=["auto", "delta", "replace", "none"],
+                    help="delta (default): the blink's eyelid deformation is ADDED to the current eyes, so an emotion's "
+                         "brows / eyes stay as drawn. replace: the neutral blink latent overwrites the eye ellipses "
+                         "(the 05c v1 / rerun teachers drew a second, neutral eyebrow with it). auto: whichever the "
+                         "ORIGINAL narrow renderer reproduces best on neutral talking (that is 'replace')")
     ap.add_argument("--teacher_tone_fix", type=int, default=1,
                     help="1 = remove the stage A teacher's global colour drift of ref.jpeg (constant per-channel offset on "
                          "every teacher frame) so the students keep the avatar's colours like the original narrow renderer")
@@ -756,9 +783,12 @@ def parse_args():
     ap.add_argument("--loss_temporal", type=float, default=5.0, help="temporal-pair loss (student change == teacher change)")
     ap.add_argument("--anchor_weight", type=float, default=5.0, help="identity anchor: motion of ref.jpeg -> ref.jpeg")
     ap.add_argument("--upper_face_weight", type=float, default=1.5)
-    ap.add_argument("--lower_face_weight", type=float, default=1.0,
+    ap.add_argument("--lower_face_weight", type=float, default=3.0,
                     help="face-loss weight of the nose-to-chin area outside the closed-lip mask (open mouth, teeth, "
                          "chin); 0 = the previous mask. Changes only the training weights, never the gate regions")
+    ap.add_argument("--mouth_face_weight", type=float, default=2.0,
+                    help="face-loss weight of the lips themselves (1 = the previous mask). Measured on the 05c rerun: "
+                         "the mouth / jaw is the region where the final renderer is furthest from its teacher")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--eval_every", type=int, default=1000)
     ap.add_argument("--eval_frames", type=int, default=16, help="frames per emotion in the evaluation set")
@@ -832,6 +862,11 @@ def main():
             log(f"blink mode inherited from {Path(a.init).name}: {inherited}")
         else:
             teacher.blink_mode = pick_blink_mode(teacher, orig, bank, device, log, out)
+    elif teacher.blink_maps is not None:
+        prev = (init_pack_peek(a.init).get("emotion_renderer") or {}).get("blink_mode")
+        log(f"blink mode {teacher.blink_mode} (set explicitly)"
+            + (f"; the init {Path(a.init).name} was trained with '{prev}' -- the student re-fits to the new teacher frames"
+               if prev and prev != teacher.blink_mode else ""))
     D, init_pack = load_student_renderer(a.init, device)
     frozen = frozen_state(orig)
     assert_frozen(D, frozen, f"--init {a.init}")
@@ -841,7 +876,7 @@ def main():
         f"{Path(a.init).name} params={D.num_params():,} blink_len={blink_len} | frozen: {', '.join(FROZEN)}")
     probe = torch.cat([m for m, v in zip(bank["seqs"][0]["m"], bank["seqs"][0]["val"]) if not v])
     mask, regions, ref_lm = face_mask(a.ref, teacher, probe, a.upper_face_weight, device, log,
-                                      lower_weight=a.lower_face_weight)
+                                      lower_weight=a.lower_face_weight, mouth_weight=a.mouth_face_weight)
     guard = (bank["range_lo"], bank["range_hi"])
     log(f"range guard (raw motion, train range + 10 %): |lo| max {float(guard[0].abs().max()):.1f}, "
         f"hi max {float(guard[1].max()):.1f}")

@@ -88,4 +88,19 @@ check("... and changes nothing where the old mask already had a weight",
 check("the gate REGIONS are identical with and without it (only training weights change)",
       all(np.array_equal(reg0[k], reg1[k]) for k in reg0))
 check("brow / eye weights are unchanged (1.5 x upper outside the eyes)", float(w1[y_brow, int(0.35 * S)]) == float(w0[y_brow, int(0.35 * S)]))
+ref2 = ROOT / "tools" / "_lf_test_ref2.png"
+Image.fromarray(np.full((64, 64, 3), 128, np.uint8)).save(ref2)
+try:
+    w2, reg2, _ = TR.face_mask(str(ref2), None, None, 1.5, torch.device("cpu"), lambda *a: None,
+                               lower_weight=3.0, mouth_weight=2.0)
+finally:
+    ref2.unlink()
+w2 = w2[0, 0].numpy()
+lips = mouth & ~eye
+check("mouth_weight = 2 doubles the weight of the lips (outside the eye ellipses)",
+      bool(np.allclose(w2[lips], w1[lips] + 1.0, atol=1e-6)))
+low_only = low & ~mouth & ~eye & (w0 == 0)
+check("lower_weight = 3 gives the open-mouth / chin area a weight of 3 where nothing weighted before",
+      bool(np.allclose(w2[low_only], 3.0, atol=1e-6)))
+check("... and the gate REGIONS still do not change with either weight", all(np.array_equal(reg0[k], reg2[k]) for k in reg0))
 print(f"\nALL {n_ok} LOWER-FACE-MASK CHECKS PASSED")

@@ -13,7 +13,10 @@ B2_GEN_CLIPS  = 600           # clips run through the trained LoRA (all 5 emotio
 B2_GEN_CFGS   = "1.0,1.5,2.0,3.0"   # guidance values of the LoRA output in the bank (the service allows 0-6)
 B2_TRANS      = 600           # neutral <-> emotion crossfade sequences
 B2_LOSS_TEMPORAL = 5.0        # temporal-pair loss weight
-BLINK_MODE    = "auto"        # auto = inherited from the B1 renderer's pack (the composite B1 was gated with)
+BLINK_MODE    = "delta"       # teacher blink composite. "replace" (what B1 / the earlier B2 used) overwrites the eye ellipses
+                              # with the NEUTRAL blink latent: that draws a SECOND eyebrow on happy / surprise (the ellipse
+                              # reaches the neutral brow height) and neutral eyes on every emotion. "delta" only adds the
+                              # eyelid motion of the blink. "auto" = inherit B1's mode (= replace).
 VIDEO_SECONDS = 10.0          # length of the comparison videos
 VIDEO_CFG     = None          # None = the pack's default guidance (what the service uses); or e.g. 2.0
 PACK_OFFSET   = 0.5           # display offset written into a TUNED COPY of the pack (None = use the 05b pack as it is, 1.0).
@@ -23,7 +26,8 @@ PACK_OFFSET   = 0.5           # display offset written into a TUNED COPY of the 
 PACK_CLAMP    = 35.0          # motion clamp of the tuned copy (None = keep 16). 05b's diagnose: raw motion is far inside
                               # the renderer-safe range (22.8 vs 31.8) while the clamp of 16 flattens happy / surprise /
                               # disgust peaks, i.e. holds the mouth pose instead of letting it move with the speech.
-LOWER_FACE_WEIGHT = 1.0       # B2 face-loss weight of the open-mouth / teeth / chin area (0 = the previous mask)
+LOWER_FACE_WEIGHT = 3.0       # B2 face-loss weight of the open-mouth / teeth / chin area (0 = the previous mask; 05c rerun: 1.0)
+MOUTH_FACE_WEIGHT = 2.0       # B2 face-loss weight of the lips themselves (1 = the previous mask)
 # ============================================================================
 if SMOKE_TEST:
     WORK_DIR = WORK_DIR.rstrip("/") + "_smoke"

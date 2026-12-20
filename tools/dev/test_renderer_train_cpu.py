@@ -248,4 +248,39 @@ check("DistilledRenderer takes RAW motion, returns [0,1] frames",
 check("the range guard keeps absurd motion finite", bool(torch.isfinite(TR.render_student(
     Ds, torch.full((4, 32), 1e4), torch.zeros(4, dtype=torch.long),
     (torch.full((32,), -9.0), torch.full((32,), 9.0)), "cpu")).all()))
+# ---- the teacher's blink composite (the double-eyebrow cause measured on the 05c videos)
+torch.manual_seed(5)
+Bn, C, H, W = 2, 4, 64, 64
+cur = torch.randn(Bn, C, H, W)                                # the emotion's maps (e.g. a RAISED brow)
+open_map = torch.randn(1, C, H, W)                           # eyes-open phase of the blink loop
+msk = TR._eye_mask(H, W, "cpu")
+check("eye ellipse mask is the runtime's: 0 above the neutral brow (y<0.30), 1 at the neutral brow / eyes (y>=0.36)",
+      float(msk[0, 0, int(0.28 * H), int(0.36 * W)]) == 0.0 and float(msk[0, 0, int(0.37 * H), int(0.36 * W)]) == 1.0
+      and float(msk[0, 0, int(0.405 * H), int(0.36 * W)]) == 1.0)
+open_batch = open_map.expand(Bn, -1, -1, -1)
+check("delta: with the eyes OPEN the current motion is returned EXACTLY (nothing of the emotion is overwritten)",
+      torch.equal(TR.blink_composite(cur, open_batch, msk, open_map, "delta"), cur))
+rep = TR.blink_composite(cur, open_batch, msk, open_map, "replace")
+inside = (msk > 0.99).expand(Bn, C, -1, -1)
+outside = (msk < 0.01).expand(Bn, C, -1, -1)
+check("replace: inside the ellipses the NEUTRAL blink latent overwrites the emotion's maps (a 2nd, neutral brow)",
+      torch.allclose(rep[inside], open_batch[inside]) and not torch.allclose(rep[inside], cur[inside]))
+check("replace: outside the ellipses the emotion is untouched (a raised brow stays there -> two brows)",
+      torch.equal(rep[outside], cur[outside]))
+blk = open_map + torch.randn(1, C, H, W) * 0.3                # a closing eyelid
+dl = TR.blink_composite(cur, blk.expand(Bn, -1, -1, -1), msk, open_map, "delta")
+check("delta: a blink adds only the eyelid deformation on top of the current eyes",
+      torch.allclose(dl, cur + msk * (blk - open_map), atol=1e-6) and torch.equal(dl[outside], cur[outside]))
+check("delta and replace agree where the current motion IS the neutral eyes-open pose (plain neutral talking)",
+      torch.allclose(TR.blink_composite(open_batch, blk.expand(Bn, -1, -1, -1), msk, open_map, "delta"),
+                     TR.blink_composite(open_batch, blk.expand(Bn, -1, -1, -1), msk, open_map, "replace"), atol=1e-5))
+a_ = argparse.Namespace(emotion_data=str(tmp / "no_index"), base=None, emotion_pack="", blink_mode="delta",
+                        lower_face_weight=3.0, mouth_face_weight=2.0, upper_face_weight=1.5)
+(tmp / "no_index").mkdir()
+(tmp / "no_index" / "index.json").write_text("{}")
+h0 = TR.bank_hash(a_, "early")
+check("a changed blink composite / loss mask changes the run identity (a resume of the old student is refused)",
+      h0 != TR.bank_hash(argparse.Namespace(**{**vars(a_), "blink_mode": "replace"}), "early")
+      and h0 != TR.bank_hash(argparse.Namespace(**{**vars(a_), "lower_face_weight": 1.0}), "early")
+      and h0 == TR.bank_hash(argparse.Namespace(**vars(a_)), "early"))
 print(f"\nALL {n_ok} RENDERER-TRAINING CPU CHECKS PASSED")
