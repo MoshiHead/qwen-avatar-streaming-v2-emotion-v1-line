@@ -560,6 +560,9 @@ def test_voice_eval(model, args, pad, device, offsets_peak, mimi, gain: float = 
             "eval_version": 2}
 
 
+LIPSYNC_WEIGHT = 0.5        # soft lip-sync term of select_score (see there)
+
+
 def select_score(ev: dict, select_by: str) -> float:
     """Higher is better. stable_score (default): expression direction on the TEST voice (falls
     back to the dataset probe when no test wav), hard-gated by OOD RAW-motion stability (the
@@ -576,7 +579,11 @@ def select_score(ev: dict, select_by: str) -> float:
     if "ood_lipsync" in ev and not (ev["ood_lipsync"] >= 0.6):
         return -1e9
     st = float(ev.get("ood_probe_strength", ev.get("probe_strength", 1.0)))
-    return s - max(0.0, abs(st - 0.9) - 0.6)
+    # lip-sync is a hard gate (>= 0.6) AND a soft term: when two packs show the same expression the one whose
+    # mouth movement follows the base adapter's more closely wins (the 05b v1 run exported step 1000, lip-sync
+    # 0.915, over step 8000, lip-sync 0.948, because the probe differed by 0.001)
+    lip = float(ev.get("ood_lipsync", 1.0))
+    return s - max(0.0, abs(st - 0.9) - 0.6) - LIPSYNC_WEIGHT * (1.0 - lip if np.isfinite(lip) else 0.0)
 
 
 # ---------------------------------------------------------------- packs

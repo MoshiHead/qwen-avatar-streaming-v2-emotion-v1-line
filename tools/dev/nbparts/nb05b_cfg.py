@@ -23,7 +23,8 @@ P_NEUTRAL_CTX = 0.5           # emotional samples start from a neutral motion co
 W_PRESERVE    = 1.0           # null row == original adapter
 BALANCE_POWER = 0.5           # 1/sqrt(freq) class re-weighting
 PREVIEW_CLAMP = 0.0           # clamp for the preview grids (0 = off: show the expression the model really produces)
-PREVIEW_OFFSET = 1.0          # also render one grid with this additive data-driven peak offset (0 = skip)
+PREVIEW_OFFSET = 0.5          # also render one grid with this additive data-driven peak offset (0 = skip); 1.0 stacks on a
+                              # LoRA that already reaches 1.1-1.2x the data's expression and holds the mouth open
 AMP_SWEEP_CFGS = ""           # e.g. "1.5,3": amplitude sweep (clamp OFF) in Section 9; "" = skip
 AMP_SWEEP_OFFSETS = ""
 SELECT_BY     = "stable_score"  # best checkpoint: test-voice probe gated by stability + lip-sync

@@ -415,6 +415,12 @@ def main():
               select_score({**ev_good, "ood_stable": False}, "stable_score") < -1e8)
         check("10f bad lip-sync can never be best",
               select_score({**ev_good, "ood_lipsync": 0.2}, "stable_score") < -1e8)
+        check("10i equal probe: the pack with the better lip-sync wins",
+              select_score({**ev_good, "ood_lipsync": 0.95}, "stable_score")
+              > select_score({**ev_good, "ood_lipsync": 0.91}, "stable_score"))
+        check("10j ... but a clearly better probe still beats a slightly better lip-sync",
+              select_score({**ev_good, "ood_probe_cos": 0.9, "ood_lipsync": 0.9}, "stable_score")
+              > select_score({**ev_good, "ood_probe_cos": 0.8, "ood_lipsync": 1.0}, "stable_score"))
         check("10g val_loss mode keeps the old behaviour",
               select_score({"val_loss": 0.5}, "val_loss") > select_score({"val_loss": 0.9}, "val_loss"))
         # 10h EmotionLoss forward/backward in BOTH modes on the synthetic student (shapes, finite
