@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-NAMES = ("F0_baseline_diagnosis",)
+NAMES = ("F0_baseline_diagnosis", "F0b_gain_sweep_lipsync")
 NB = {k: json.loads((ROOT / "notebooks" / f"{k}.ipynb").read_text(encoding="utf-8")) for k in NAMES}
 errors = []
 
@@ -96,6 +96,55 @@ for name, cond in [
      '--full "$W/renderer.ckpt"' in f0 and '--narrow "$W/renderer_narrow.pt"' in f0),
     ("F0 uses the EXISTING adapter (the configured base adapter, not a new one)", "--base {shlex.quote(str(ADAPTER))}" in f0),
     ("F0 stops (fail) if the diagnosis did not produce a report", "f0_report.json" in f0 and "fail(" in f0),
+]:
+    verdict(name, cond)
+
+# ---- F0b: read-only, no dataset generation, no training, and everything it promises
+fb = "\n".join(code_cells("F0b_gain_sweep_lipsync"))
+cfg_b = next(c for c in code_cells("F0b_gain_sweep_lipsync") if "F0b CONFIGURATION" in c)
+cfg_vars = set(re.findall(r"^([A-Z][A-Z0-9_]+)\s*=", cfg_b, re.M))
+tests_in_nb = set(re.findall(r"\"(test_[a-z_0-9]+)\"", fb))
+need_b = next((c for c in code_cells("F0b_gain_sweep_lipsync") if "need = [" in c), "")
+USED_ELSEWHERE = {"PROJECT_URL", "PROJECT_BRANCH", "PROJECT_DIR", "ADAPTER_REPO", "ADAPTER_FILE", "ADAPTER_REVISION",
+                  "ADAPTER_SHA256", "BASE_ADAPTER_PATH", "TRAIN_GPU", "MIN_FREE_GB", "WORK_DIR", "DATA_DIR", "TEST_WAV"}
+for name, cond in [
+    ("F0b runs exactly one module, qwen_avatar.gain_sweep (no gen_dataset / train / export / launch module)",
+     set(re.findall(r"-m (qwen_avatar\.[a-z_0-9]+)", fb)) == {"qwen_avatar.gain_sweep"}),
+    ("F0b never starts a background job, copies a file, saves a checkpoint or writes bytes",
+     not re.search(r"(?<!def )\bjob_start\(|shutil\.copy|torch\.save|\.write_bytes", fb)),
+    # the NEED_FILES list is stripped first: it legitimately names train_emotion_renderer.py (Teacher is IMPORTED from it, never run)
+    ("F0b does not run any dataset-generation or training script (bash scripts, python -m modules, python files)",
+     not re.search(r"bash scripts/(generate|train|make_prompts|prepare_teacher|run_teacher|serve)|launch_gen|extract_features|"
+                   r"-m qwen_avatar\.(gen_dataset|train|launch|extract)|\"\$PY\"\s+\S*(train|gen_dataset)\S*\.py",
+                   re.sub(r"need = \[.*?\]\n", "", fb, flags=re.S))),
+    ("F0b fingerprints its inputs before and re-checks them after (also inside the run)",
+     fb.count("FINGERPRINT") >= 3 and "read_only" in fb and "unchanged" in fb),
+    ("F0b writes only into diagnosis_f0b/ (+ its own f0b_assets download folder)",
+     'OUT = WORK / "diagnosis_f0b"' in fb and "--out {shlex.quote(str(OUT))}" in fb and 'ASSETS = WORK / "f0b_assets"' in fb),
+    ("F0b runs ALL its CPU self-tests before judging anything and stops (fail) when one fails",
+     {"test_lipsync_metrics", "test_diagnose_renderers", "test_face_metrics", "test_sweep_report", "test_gain_sweep_cpu",
+      "test_gain_sweep_e2e_cpu"} <= tests_in_nb and "self-tests failed" in fb),
+    ("F0b calibrates SyncNet on the authors' published example and refuses to use it if it does not reproduce",
+     "test_syncnet_eval.py" in fb and "CALIBRATION OK" in fb and "SyncNet is NOT used" in fb),
+    ("F0b falls back to landmarks only when SyncNet cannot be downloaded (no hard failure)",
+     "continuing WITHOUT SyncNet" in fb and 'SYNCNET_W = ""' in fb),
+    ("F0b tests BOTH renderers and uses the EXISTING adapter",
+     '--full "$W/renderer.ckpt"' in fb and '--narrow "$W/renderer_narrow.pt"' in fb and "--base {shlex.quote(str(ADAPTER))}" in fb),
+    ("F0b passes every configured knob to the run (gains, base gain, clips, seconds, videos, tile, boxes, syncnet, data, wav)",
+     all(k in fb for k in ("--gains", "--base_gain", "--per_emotion", "--max_seconds", "--videos", "--tile", "--face_box",
+                           "--mouth_box", "--syncnet", "--data", "--wav"))),
+    ("F0b stops (fail) if the sweep did not produce a report", "f0b_report.json" in fb and "the sweep failed" in fb),
+    ("F0b shows the gates, the table, the verdict, the landmark check image and the videos",
+     all(t in fb for t in ("validity gates", "gain sweep per renderer", "Verdict", "f0b_landmark_check.png", "show_video("))),
+    ("F0b's configuration offers the requested gains 1.0 / 1.25 / 1.5 and a base gain",
+     'GAINS         = "1.0,1.25,1.5"' in cfg_b and "BASE_GAIN" in cfg_vars),
+    ("every configuration variable of F0b is used by a later cell",
+     all(fb.count(k) >= 2 for k in cfg_vars - USED_ELSEWHERE)),
+    ("F0b lists every file its self-tests import in NEED_FILES",
+     all(f in need_b for f in ("tools/dev/synth_face.py", "tools/dev/test_gain_sweep_e2e_cpu.py", "tools/dev/test_syncnet_eval.py",
+                               "src/niloys/qwen_avatar/gain_sweep.py", "src/niloys/qwen_avatar/syncnet_eval.py",
+                               "src/niloys/qwen_avatar/face_metrics.py", "src/niloys/qwen_avatar/sweep_report.py",
+                               "src/niloys/live/imtalker_try19_student_live.py", "src/niloys/qwen_avatar/test_emotion.py"))),
 ]:
     verdict(name, cond)
 print()
