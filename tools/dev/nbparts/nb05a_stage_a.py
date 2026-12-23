@@ -6,8 +6,9 @@ The reference recipe, unchanged (`src/imtalker/renderer/train_renderer_avatar.py
 `adapt → latent_token_decoder → decode` on real emotional frames of the dataset, **motion encoder and appearance
 encoder frozen** (all motion latents stay valid), reference = a neutral frame, `ref.jpeg` (50 %) or the same clip,
 loss = L1 + 10·VGG + 100·face-VGG (eyes + mouth + 1.5× brows / forehead) + GAN 0.1, cosine lr 2e-5, EMA 0.999.
-**A1** frames + landmarks (resumable) · **A2** training (background, resumable) · **A3** original vs fine-tuned on
-held-out frames · **A4 the teacher gate**: the fine-tuned renderer must *actually* draw strong, accurate, localized
+**A1** frames + landmarks (resumable) · **A2** training (background, resumable) · **A5 test videos** (automatic, right
+after training: the same test audio drawn by the original and the fine-tuned renderer, saved as MP4) · **A3** original vs
+fine-tuned on held-out frames · **A4 the teacher gate**: the fine-tuned renderer must *actually* draw strong, accurate, localized
 expressions (real held-out frames, brows / eyes / mouth, and the offsets on `ref.jpeg`) before anything is distilled from it.
 '''
 
@@ -91,4 +92,24 @@ else:
     ok("Stage A gate passed: the fine-tuned full renderer is a valid teacher.")
 '''
 
-A_CELLS = [("markdown", STAGE_A_MD), ("code", A1), ("code", A2), ("code", A2B), ("code", A3), ("code", A4)]
+A5_MD = r'''
+### Stage A5 · test videos + quality analysis: ORIGINAL full renderer vs the fine-tuned one (automatic)
+Runs by itself as soon as stage A training has finished and the fine-tuned renderer exists. The **same test audio** (`TEST_WAV`,
+default `tools/test_question.wav`, plus one held-out clip of the dataset) goes through the existing adapter once; the resulting
+talking motion is drawn by **both** full renderers, neutral and with each emotion's expression offset eased in like the live
+engine. One MP4 per emotion (**left = original `renderer.ckpt`, right = your fine-tuned renderer**, audio included), a contact
+sheet, per-video metrics (emotion visibility in brows / eyes / mouth, lip-sync, facial movement, smoothness / flicker, frozen /
+blank frames, sharpness, colour drift) and a structured **`test_analysis.md`** with the detected issues, their severity, possible
+causes and recommended fixes: give that file to Claude Code to investigate problems. Everything is saved to
+`WORK_DIR/test_reports/05a_full_renderer/`. The motion is identical in both panels, so every difference comes from the renderer
+weights alone. It is read-only and never blocks the pipeline: a failure here only prints a warning, and the report says what happened.
+'''
+
+from .stage_tests import build_cell                                    # noqa: E402
+
+A5 = build_cell('05a')
+
+# A5 sits right after the training wait and BEFORE the gate: a failing teacher gate stops "Run All" (fail()), and the
+# videos are exactly what you want to look at in that case.
+A_CELLS = [("markdown", STAGE_A_MD), ("code", A1), ("code", A2), ("code", A2B), ("markdown", A5_MD), ("code", A5),
+           ("code", A3), ("code", A4)]

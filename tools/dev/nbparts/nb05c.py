@@ -6,8 +6,28 @@ from .nb05c_b2 import B2_MD, B2_START, B2_WAIT
 from .nb05c_cfg import CFG_C, INTRO_C, LOCATE_C
 from .nb05c_videos import VIDEOS
 from .shared import COMMON_HELPERS, ENV_CELL, GPU_CELL, PROJECT_CELL, WEIGHTS_CELL
+from .stage_tests import build_cell
 
-NEED_C = ["scripts/env.sh", "scripts/setup_env.sh", "scripts/prepare_student.sh", "scripts/prepare_emotion.sh",
+TEST_MD_C = r'''
+## Stage B2b · test videos + quality analysis: PREVIOUS renderer (B1) vs the FINAL renderer (B2) (automatic)
+Runs by itself as soon as stage B2 has produced `renderer_emotion_final.pt`. The **same test audio** (`TEST_WAV`, plus one held-out
+clip of the dataset) goes through the trained (tuned) emotion pack once per emotion (neutral, happy, sad, angry, surprise, disgust)
+and once with the original adapter; the **identical motion** is drawn by the previous renderer (`renderer_early.pt`) and by the
+final one. Per clip and emotion: a side-by-side MP4 (**left = previous B1, right = final B2**, audio included), a contact sheet,
+metrics (emotion visibility in brows / eyes / mouth against each renderer's own original-adapter render, lip-sync, facial movement,
+smoothness / flicker, frozen / blank frames, sharpness, neutral drift) and a structured **`test_analysis.md`** with the detected
+issues, severity, possible causes and recommended fixes (give it to Claude Code). Saved to `WORK_DIR/test_reports/05c_final_renderer/`.
+This is an *analysis* of the two renderers on the same input; the teacher-based **video gate** below stays the pass / fail decision.
+It is read-only and never blocks the pipeline: a failure here only prints a warning.
+'''
+
+NEED_C = ["src/niloys/qwen_avatar/stage_test_videos.py", "src/niloys/qwen_avatar/stage_analysis.py",
+          "src/niloys/qwen_avatar/stage_common.py", "src/niloys/qwen_avatar/stage_issues.py",
+          "src/niloys/qwen_avatar/stage_kb.py", "src/niloys/qwen_avatar/stage_report.py",
+          "src/niloys/qwen_avatar/preview.py", "src/niloys/qwen_avatar/diagnose_renderers.py",
+          "src/niloys/qwen_avatar/face_metrics.py", "src/niloys/qwen_avatar/lipsync_metrics.py",
+          "src/niloys/qwen_avatar/features.py", "src/niloys/qwen_avatar/dataset.py"]
+NEED_C += ["scripts/env.sh", "scripts/setup_env.sh", "scripts/prepare_student.sh", "scripts/prepare_emotion.sh",
           "scripts/serve.sh", "src/niloys/qwen_avatar/emotion.py", "src/niloys/qwen_avatar/emotion_data.py",
           "src/niloys/qwen_avatar/emotion_preview.py", "src/niloys/qwen_avatar/train_emotion_renderer.py",
           "src/niloys/qwen_avatar/renderer_gate.py", "src/niloys/qwen_avatar/renderer_videos.py",
@@ -98,5 +118,6 @@ NB05C = [("markdown", INTRO_C), ("markdown", "## 0 · Configuration"), ("code", 
          ("code", PROJECT_CELL.replace("NEED_FILES", repr(NEED_C))), ("code", ENV_CELL),
          ("code", WEIGHTS_CELL.replace("EXTRA_ASSETS\n", ASSETS_C)), ("code", LOCATE_C),
          ("markdown", B2_MD), ("code", B2_START), ("code", B2_WAIT),
+         ("markdown", TEST_MD_C), ("code", build_cell("05c")),
          ("markdown", "## Final validation · six-emotion comparison videos (same audio)"), ("code", VIDEOS),
          ("markdown", "## Speed + live service check"), SERVICE, ("markdown", "## Export"), ("code", EXPORT)]

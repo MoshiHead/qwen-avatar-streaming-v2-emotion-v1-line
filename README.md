@@ -251,7 +251,32 @@ step, bank hash — a changed bank refuses to resume); the LoRA from its own che
 **Tests that need no GPU** (`python tools/dev/<file>`): `test_renderer_gate.py` (metric math),
 `test_renderer_train_cpu.py` (sampler, temporal loss, evaluator, prerequisites), `test_renderer_bank_cpu.py` (bank ==
 the live runtime path), `test_renderer_main_cpu.py` (whole `main()` incl. gating, exit codes, resume),
-`check_notebooks.py` (the three notebooks: syntax, names, flags, cross-notebook paths and requirements).
+`check_notebooks.py` (the three notebooks: syntax, names, flags, cross-notebook paths and requirements),
+`test_stage_analysis_cpu.py` (stage-test metrics, issue detection, report), `test_stage_videos_cpu.py` (stage-test generation for
+05a / 05b / 05c, missing checkpoints, GPU out-of-memory retry, never-raise guarantee) and `test_stage_notebook_cells_cpu.py` (the
+generated stage-test notebook cells are executed with stubbed helpers).
+
+**Automatic stage tests (test videos + quality analysis).** Every notebook ends its main task with a read-only test cell, one
+shared template (`tools/dev/nbparts/stage_tests.py`) calling `python -m qwen_avatar.stage_test_videos --stage 05a|05b|05c`. It uses
+the **same test audio** (`TEST_WAV` + one held-out dataset clip) and the exact runtime motion path, renders **A (baseline)** and
+**B (trained)** with identical inputs, and writes `WORK_DIR/test_reports/<stage>/`:
+
+| stage | notebook cell | A (baseline) vs B (trained) | output folder |
+|---|---|---|---|
+| 05a | Stage A5, after A2, before the A3 / A4 gate | original `renderer.ckpt` vs the stage A fine-tune (identical motion) | `test_reports/05a_full_renderer/` |
+| 05b | Section 9b, after the evaluation, before the export | original adapter vs the trained emotion adapter, six emotions (same B1 renderer) | `test_reports/05b_emotion_lora/` |
+| 05c | Stage B2b, after B2, before the video gate | B1 `renderer_early.pt` vs final `renderer_emotion_final.pt`, six emotions (identical motion) | `test_reports/05c_final_renderer/` |
+
+Each folder holds `test_analysis.md` (summary, configuration with checkpoint fingerprints, per-emotion results, detected issues with
+severity / evidence / possible causes / recommended fixes, improvements and regressions, run log, hand-off for Claude Code),
+`test_config.json`, `metrics/metrics.json` + `metrics/issues.json`, `videos/*.mp4` (A left, B right, audio included) and
+`grids/*_contact_sheet.png`. Measured per video: emotion visibility (brows / eyes / mouth), lip-sync (68-point landmarks when
+face-alignment is installed, else the mouth-box proxy), facial movement, smoothness / flicker, pop frames, frozen / blank / non-finite
+frames, sharpness, colour drift. All are **pixel-level proxies** with heuristic thresholds (written into the report), not ground truth.
+The cell never raises: a missing checkpoint gives a `SKIPPED` report, a failing video `PARTIAL` / `FAILED`, a GPU out-of-memory is
+retried with a smaller chunk. Switch it off / redo it with `STAGE_A_TEST_VIDEOS` / `LORA_TEST_VIDEOS` / `FINAL_TEST_VIDEOS` (and
+`*_TEST_FORCE`) in each notebook's Section 0. In 05b a failed stability gate is deferred until the videos exist (Section 9c stops
+the notebook before the export); the teacher / B2 / video gates are unchanged.
 
 * **Smoke test:** 05a / 05b / 05c each have `SMOKE_TEST = True` in Section 0 (tiny data, a few hundred steps, outputs in
   `WORK_DIR_smoke`, no upload; gates only print). Run them in order, then set it back to `False` for the real run.

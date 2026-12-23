@@ -11,12 +11,17 @@ def pick(cells, needle):
 
 
 NEED_A = [
+    "src/niloys/qwen_avatar/stage_test_videos.py", "src/niloys/qwen_avatar/stage_analysis.py", "src/niloys/qwen_avatar/stage_common.py",
+    "src/niloys/qwen_avatar/stage_issues.py", "src/niloys/qwen_avatar/stage_kb.py", "src/niloys/qwen_avatar/stage_report.py",
+    "src/niloys/qwen_avatar/diagnose_renderers.py", "src/niloys/qwen_avatar/face_metrics.py", "src/niloys/qwen_avatar/lipsync_metrics.py",
+    "src/niloys/qwen_avatar/features.py", "src/niloys/qwen_avatar/dataset.py",
     "scripts/env.sh", "scripts/setup_env.sh", "scripts/prepare_student.sh", "scripts/prepare_emotion.sh",
     "src/niloys/qwen_avatar/emotion.py", "src/niloys/qwen_avatar/emotion_data.py",
     "src/niloys/qwen_avatar/emotion_preview.py", "src/niloys/qwen_avatar/test_emotion.py",
     "src/niloys/qwen_avatar/train_emotion.py", "src/niloys/qwen_avatar/train_emotion_renderer.py",
     "src/niloys/qwen_avatar/renderer_gate.py", "src/niloys/qwen_avatar/renderer_teacher_check.py",
-    "src/niloys/qwen_avatar/engine.py", "src/niloys/student/model.py", "src/niloys/student/renderer.py",
+    "src/niloys/qwen_avatar/engine.py", "src/niloys/qwen_avatar/teacher_videos.py", "src/niloys/qwen_avatar/preview.py",
+    "src/niloys/student/model.py", "src/niloys/student/renderer.py",
     "src/imtalker/renderer/train_renderer_avatar.py", "src/imtalker/renderer/prepare_renderer_data.py",
     "src/imtalker/renderer/models.py", "src/imtalker/renderer/vgg19_mask.py", "tools/test_question.wav"]
 

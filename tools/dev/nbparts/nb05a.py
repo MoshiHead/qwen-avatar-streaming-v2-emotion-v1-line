@@ -16,6 +16,16 @@ STAGE_A_CLIPS      = 0        # 0 = every video
 STAGE_A_VAL_EVERY  = 40       # every N-th clip is held out
 STAGE_A_EVAL_EVERY = 2000
 
+# ---- stage A5: automatic test videos + quality analysis after stage A (original full renderer vs the fine-tuned one, same audio)
+#      Output: WORK_DIR/test_reports/05a_full_renderer/ (videos, grids, metrics, test_analysis.md). Read-only; never blocks the pipeline.
+STAGE_A_TEST_VIDEOS   = True       # run it as soon as stage A has finished (False = skip the whole stage test)
+STAGE_A_TEST_FORCE    = False      # True = redo it even if a report newer than the checkpoints exists
+STAGE_A_EXTRA_TEST_WAVS = []       # more test audio files, e.g. ["/workspace/my_voice.wav"]; TEST_WAV (above) is always used
+STAGE_A_TEST_HELDOUT  = True       # also use one held-out clip of the dataset's own audio (a second voice, never trained on)
+STAGE_A_TEST_SECONDS  = 10         # seconds of each test audio
+STAGE_A_TEST_TILE     = 384        # px of one panel (the video is two panels wide)
+STAGE_A_TEST_SHOW     = 2          # how many videos to play inline in the notebook (all are saved)
+
 # ---- stage B1: early narrow distillation from the stage A teacher (no emotion LoRA needed)
 B1_STEPS      = 20000
 B1_WARMUP     = 300

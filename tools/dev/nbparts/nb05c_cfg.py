@@ -1,5 +1,6 @@
 """Configuration + text of notebook 05c (stage B2, comparison videos, export)."""
 from .cfg import COMMON_CFG
+from .stage_tests import config_block
 
 CFG_C = COMMON_CFG + r'''
 # ---- stage B2: final narrow renderer, distilled on the REAL output of the trained LoRA
@@ -28,15 +29,20 @@ PACK_CLAMP    = 35.0          # motion clamp of the tuned copy (None = keep 16).
                               # disgust peaks, i.e. holds the mouth pose instead of letting it move with the speech.
 LOWER_FACE_WEIGHT = 3.0       # B2 face-loss weight of the open-mouth / teeth / chin area (0 = the previous mask; 05c rerun: 1.0)
 MOUTH_FACE_WEIGHT = 2.0       # B2 face-loss weight of the lips themselves (1 = the previous mask)
+
+@@FINAL_TEST_BLOCK@@
 # ============================================================================
 if SMOKE_TEST:
     WORK_DIR = WORK_DIR.rstrip("/") + "_smoke"
     B2_STEPS, B2_WARMUP, B2_EVAL_EVERY, B2_GEN_CLIPS, B2_TRANS = 200, 20, 100, 40, 40
     VIDEO_SECONDS = 6.0
+    FINAL_TEST_SECONDS = 6
     UPLOAD_REPO = ""
     print("SMOKE TEST: B2 200 steps; gates print but do not stop the run. The smoke renderer is not for streaming.")
 print("Configuration loaded. Next: run the helper cell.")
 '''
+CFG_C = CFG_C.replace("@@FINAL_TEST_BLOCK@@\n", config_block("05c"))
+assert "@@" not in CFG_C
 
 INTRO_C = r'''
 # 05c · Final narrow renderer (stage B2) + six-emotion comparison videos

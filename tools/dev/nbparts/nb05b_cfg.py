@@ -1,5 +1,6 @@
 """Configuration + text of notebook 05b (the 12,000-step emotion LoRA)."""
 from .cfg import COMMON_CFG
+from .stage_tests import config_block
 
 CFG_B = COMMON_CFG + r'''
 # ---- training (PersonaPlex EMOTION_V5 defaults + QWEN_EMOTION_V3 open-loop stability / voice fixes)
@@ -33,6 +34,8 @@ EVAL_EVERY    = 500
 GRID_EVERY    = 2000          # render a 2x3 emotion grid every N steps (0 = only at the end)
 NUM_GPUS      = 1             # >1: torchrun DDP on the visible GPUs
 RESTART       = False         # True: delete the run folder and start from scratch (default: resume)
+
+@@LORA_TEST_BLOCK@@
 # ============================================================================
 if SMOKE_TEST:
     WORK_DIR = WORK_DIR.rstrip("/") + "_smoke"
@@ -46,6 +49,8 @@ elif STEPS != 12000:
     print(f"WARNING: STEPS = {STEPS}; the requested schedule is the full 12,000 steps.")
 print("Configuration loaded. Next: run the helper cell.")
 '''
+CFG_B = CFG_B.replace("@@LORA_TEST_BLOCK@@\n", config_block("05b"))
+assert "@@" not in CFG_B
 
 INTRO_B = r'''
 # 05b · Emotion LoRA (12 000 steps, early stopping OFF)
